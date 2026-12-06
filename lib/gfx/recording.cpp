@@ -26,6 +26,8 @@
 #include <ranges>
 #include <string>
 #include <type_traits>
+#include <mutex>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1281,12 +1283,34 @@ uint32_t align_uniform(uint32_t value) {
   return AURORA_ALIGN(value, detail::resources().limits.minUniformBufferOffsetAlignment);
 }
 
+#if !defined(AURORA_GFX_DEBUG_GROUPS) && defined(AURORA_GFX_DEKO3D)
+namespace {
+// aleks2 (720p60 step 7c): the labels of deko3d's GPU groups, kept for the process. An unordered_set never moves
+// its elements, so a label's pointer stays valid while the render worker encodes a pass that holds it. The game
+// inserts a few dozen distinct names (GX_DEBUG_GROUP); past kMaxMarkerLabels they share one.
+constexpr size_t kMaxMarkerLabels = 1024;
+std::mutex g_markerLabelMutex;
+std::unordered_set<std::string> g_markerLabels;
+
+const char* intern_marker_label(std::string&& label) {
+  std::lock_guard<std::mutex> lock(g_markerLabelMutex);
+  if (auto it = g_markerLabels.find(label); it != g_markerLabels.end()) return it->c_str();
+  if (g_markerLabels.size() >= kMaxMarkerLabels) return "(too many marker names)";
+  return g_markerLabels.insert(std::move(label)).first->c_str();
+}
+} // namespace
+#endif
+
 void insert_debug_marker(std::string label) {
 #if defined(AURORA_GFX_DEBUG_GROUPS)
   auto& markers = current_frame_packet().debugMarkers;
   const auto idx = markers.size();
   markers.emplace_back(std::move(label));
   push_command(CommandType::DebugMarker, {.debugMarkerIndex = idx});
+#elif defined(AURORA_GFX_DEKO3D)
+  // 720p60 step 7c: deko3d's GPU groups (dk_encode.cpp) by an interned label, not an index into the frame's
+  // vector, which the render worker could read while it reallocates (720p60-10 crashed on it)
+  push_command(CommandType::DebugMarker, {.debugMarkerLabel = intern_marker_label(std::move(label))});
 #endif
 }
 

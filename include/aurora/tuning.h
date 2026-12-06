@@ -176,6 +176,20 @@ typedef struct {
 void aurora_gpu_timing_set_enabled(bool enabled);
 void aurora_gpu_timing_stats(AuroraGpuTimingStats* out);
 
+/* aleks2 (720p60 step 7): GPU time by group, deko3d only (lib/deko/dk_encode.cpp). While the GPU timestamps are on
+ * (aurora_gpu_timing_set_enabled), every segment of a frame between two timestamps is added to a group: the last GX
+ * debug marker before it (GXInsertDebugMarker), or before the frame's first marker the render pass's label;
+ * copies, conversions, the present and ImGui have their own groups. Running totals since launch, ids stable
+ * (a group's index never changes; at most 512, then group 0). Writes up to max groups and returns how many;
+ * *frames (may be NULL) is the number of frames whose timestamps were added. Other renderers: 0 groups, 0 frames. */
+typedef struct {
+  char name[64];
+  uint64_t ns;       /* GPU time, real ns */
+  uint64_t segments; /* segments added */
+  uint64_t draws;    /* draws in them */
+} AuroraGpuGroup;
+size_t aurora_gfx_gpu_groups(AuroraGpuGroup* out, size_t max, uint64_t* frames);
+
 /* V1-c1: render-target sets kept per internal resolution, so that going back to a size
  * already visited reuses its textures instead of allocating a new set (dynamic resolution).
  * 0 = previous behaviour (a new set on every change, the old one dropped); at most 6. Main

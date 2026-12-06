@@ -1023,3 +1023,11 @@ void aurora_gfx_render_cpu_stats(AuroraRenderCpuStats* out) {
   }
 #endif
 }
+
+#if !defined(AURORA_GFX_DEKO3D)
+// aleks2 (720p60 step 7): GPU groups are deko3d's (lib/deko/dk_encode.cpp); other renderers have none.
+extern "C" size_t aurora_gfx_gpu_groups(AuroraGpuGroup*, size_t, uint64_t* frames) {
+  if (frames != nullptr) *frames = 0;
+  return 0;
+}
+#endif
