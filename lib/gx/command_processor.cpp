@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <atomic>
 #include <cstring>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -41,12 +42,30 @@ LookupMemo<PipelineConfig, gfx::PipelineRef, ShaderInfo, 256, 4> g_pipelineMemo;
 
 // aleks2 (FIFO-opt): the fast-path switches (AURORA_FIFO_FAST_*) and their counters.
 // Only the FIFO thread writes the counters (plain load/store, as the uniform ones).
-std::atomic<uint32_t> g_fifoFast{0};
+// 720p60 step 5: every switch is on by default, but UNIFORM_IN_PLACE is only allowed once the renderer says its
+// staging is CPU-cached (set_fifo_fast_allowed, from dk::staging_create). Over uncached staging the in-place
+// rewrites cost more than they save (step 4 A/B, Hyrule worker 10.0 -> 10.6 ms), and Dawn was never measured.
+// g_fifoFast is always requested & allowed.
+namespace {
+std::mutex g_fifoFastMutex;
+uint32_t g_fifoFastRequested = AURORA_FIFO_FAST_ALL;
+uint32_t g_fifoFastAllowed = AURORA_FIFO_FAST_ALL & ~uint32_t(AURORA_FIFO_FAST_UNIFORM_IN_PLACE);
+} // namespace
+std::atomic<uint32_t> g_fifoFast{AURORA_FIFO_FAST_ALL & ~uint32_t(AURORA_FIFO_FAST_UNIFORM_IN_PLACE)};
 FifoFastCounters g_fifoFastStats;
+
+void set_fifo_fast_allowed(uint32_t mask) noexcept {
+  std::lock_guard lock(g_fifoFastMutex);
+  g_fifoFastAllowed = mask & AURORA_FIFO_FAST_ALL;
+  g_fifoFast.store(g_fifoFastRequested & g_fifoFastAllowed, std::memory_order_relaxed);
+}
 } // namespace aurora::gx
 
 extern "C" void aurora_gx_set_fifo_fast(uint32_t mask) {
-  aurora::gx::g_fifoFast.store(mask & AURORA_FIFO_FAST_ALL, std::memory_order_relaxed);
+  std::lock_guard lock(aurora::gx::g_fifoFastMutex);
+  aurora::gx::g_fifoFastRequested = mask & AURORA_FIFO_FAST_ALL;
+  aurora::gx::g_fifoFast.store(aurora::gx::g_fifoFastRequested & aurora::gx::g_fifoFastAllowed,
+                               std::memory_order_relaxed);
 }
 
 extern "C" uint32_t aurora_gx_get_fifo_fast(void) { return aurora::gx::g_fifoFast.load(std::memory_order_relaxed); }

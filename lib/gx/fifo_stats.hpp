@@ -41,6 +41,10 @@ struct alignas(64) WorkerGroup {
   std::atomic<uint64_t> processedBytes{0};
   std::atomic<uint64_t> processCalls{0};
   std::atomic<uint64_t> sleeps{0};
+  // aleks2 (720p60 step 2): stream jobs run (fifo::queue_job) and the time in them (the gfx end/begin of a frame,
+  // including its wait for a frame slot and a staging buffer).
+  std::atomic<uint64_t> jobs{0};
+  std::atomic<uint64_t> jobNs{0};
 };
 
 struct alignas(64) ProducerGroup {

@@ -2,6 +2,7 @@
 #include <aurora/time.hpp>
 #include <algorithm>
 #include <array>
+#include <utility>
 
 #ifdef AURORA_ENABLE_GX
 #include "aux_window.hpp"
@@ -251,6 +252,22 @@ const AuroraEvent* update() noexcept {
   return window::poll_events();
 }
 
+// aleks2 (720p60 step 2): end_frame_mode async (docs/investigaciones/720p60-async-end-frame.md). The number of the
+// stream job that begins the current frame on the FIFO worker; 0 when the frame began on the game thread. Game thread.
+uint64_t g_asyncBeginJob = 0;
+
+gfx::EndFrameCallback make_present_callback(wgpu::BindGroup rmlBindGroup, bool rmlOverlay, webgpu::Viewport viewport,
+                                            int64_t latencyInputNs, imgui::DrawData imguiDrawData);
+
+// Whether this frame's end can run on the FIFO worker: RmlUi records on the game thread.
+bool can_end_frame_async() noexcept {
+#if AURORA_ENABLE_RMLUI
+  return !rmlui::is_showing();
+#else
+  return true;
+#endif
+}
+
 bool begin_frame() noexcept {
   ZoneScoped;
 #ifdef AURORA_ENABLE_GX
@@ -275,6 +292,20 @@ bool begin_frame() noexcept {
   }
 
   imgui::new_frame(window::get_window_size());
+#if defined(AURORA_GFX_DEKO3D)
+  // 720p60 step 2: the gfx begin runs on the FIFO worker, after the previous frame's end (stream order). Only with
+  // deko3d, whose begin cannot fail (its staging buffers are always mapped), so the game thread can go on at once.
+  if (gx::fifo::async_frames_enabled() && gfx::dk::active()) {
+    g_asyncBeginJob = gx::fifo::queue_begin_job([] {
+      const bool begun = gfx::begin_frame(true);
+      AURORA_ASSERT(begun, "aurora: the deko3d frame could not begin on the FIFO worker");
+    });
+    gx::fifo::begin_frame();
+    return true;
+  }
+#endif
+  g_asyncBeginJob = 0;
+  gx::fifo::wait_for_jobs();  // 720p60 step 2: a frame handed over before ends before this one begins here
   if (!gfx::begin_frame()) {
     return false;
   }
@@ -286,6 +317,25 @@ bool begin_frame() noexcept {
 void end_frame() noexcept {
   ZoneScoped;
 #ifdef AURORA_ENABLE_GX
+  // 720p60 step 2: an async frame is handed to the FIFO worker, which ends it after its last command (what the
+  // synchronous path below does after its drain, in the same order) while the game thread goes on.
+  if (const uint64_t beginJob = std::exchange(g_asyncBeginJob, 0); beginJob != 0 && can_end_frame_async()) {
+    auto imguiDrawData = imgui::freeze();
+    const auto& presentSource = webgpu::present_source();
+    const auto viewport = webgpu::calculate_present_viewport(webgpu::g_graphicsConfig.surfaceConfiguration.width,
+                                                             webgpu::g_graphicsConfig.surfaceConfiguration.height,
+                                                             presentSource.size.width, presentSource.size.height);
+    const int64_t latencyInputNs = gfx::latency_take_input();
+    gx::fifo::hand_over_frame(
+        beginJob, [callback = make_present_callback({}, false, viewport, latencyInputNs, std::move(imguiDrawData))] {
+          gx::fifo::end_frame_on_worker();
+          gx::texture::end_frame();
+          gfx::finish();
+          gfx::end_frame(callback);
+        });
+    return;
+  }
+  // (an async begin with an RmlUi document showing ends here: the drain waits for its begin job first)
   gx::fifo::drain(gx::fifo::DrainSite::EndFrame);
   gx::fifo::end_frame();
   gx::texture::end_frame();
@@ -309,9 +359,19 @@ void end_frame() noexcept {
 
   // aleks2 (V1): the input -> present probe: this frame's first controller read
   const int64_t latencyInputNs = gfx::latency_take_input();
-  gfx::end_frame([rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport, latencyInputNs,
-                  imguiDrawData = std::move(imguiDrawData)](
-                     wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> afterSubmitCallbacks) {
+  gfx::end_frame(make_present_callback(std::move(rmlBindGroup), rmlOverlay, viewport, latencyInputNs,
+                                       std::move(imguiDrawData)));
+#endif
+}
+
+#ifdef AURORA_ENABLE_GX
+// 720p60 step 2: the present, as a callback for gfx::end_frame (render worker); out of end_frame so the async path
+// above can hand it to the FIFO worker. Unchanged otherwise.
+gfx::EndFrameCallback make_present_callback(wgpu::BindGroup rmlBindGroup, bool rmlOverlay, webgpu::Viewport viewport,
+                                            int64_t latencyInputNs, imgui::DrawData imguiDrawData) {
+  return [rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport, latencyInputNs,
+          imguiDrawData = std::move(imguiDrawData)](
+             wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> afterSubmitCallbacks) {
 #if defined(AURORA_GFX_DEKO3D)
     if (gfx::dk::active()) {
       // aleks2 (deko3d P1): the frame was recorded into deko3d as its passes were sealed (lib/deko);
@@ -540,10 +600,9 @@ void end_frame() noexcept {
     TracyPlot("aurora: lastIndexSize", static_cast<int64_t>(stats.lastIndexSize));
     TracyPlot("aurora: lastStorageSize", static_cast<int64_t>(stats.lastStorageSize));
     TracyPlot("aurora: lastTextureUploadSize", static_cast<int64_t>(stats.lastTextureUploadSize));
-  });
-
-#endif
+  };
 }
+#endif
 } // namespace
 } // namespace aurora
 

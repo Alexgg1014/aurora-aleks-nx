@@ -7,6 +7,7 @@
 #include <aurora/tuning.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -58,6 +59,46 @@ std::atomic<bool> sWorkerSleeping{false};
 std::atomic<uint32_t> sDrainWaiters{0};
 DrainSite sDrainTag = kUntagged; // game thread only
 
+// aleks2 (720p60 step 1): the end of frame's stream buffer swap (aurora_gx_set_end_frame_mode; docs/investigaciones/
+// 720p60-async-end-frame.md). 0 = sync: one buffer, reset after the drain (as before). 1 = double: the end-of-frame
+// drain retires the game thread's buffer and gives it a second one *before* waiting, so the worker reads the retired
+// buffer while the game thread could already write the next frame; the wait itself is unchanged (still synchronous).
+// Read once per end-of-frame drain.
+// 720p60 step 6: async (2) by default; aurora.cpp only takes the async path with deko3d (elsewhere: sync).
+std::atomic<uint32_t> sEndFrameMode{2};
+constexpr uint32_t kInitialCapacity = 64 * 1024;
+// The buffer the worker may still read after a swap: absolute stream positions [base, base + size). Guarded by
+// sBufferMutex; data == nullptr when there is none.
+struct RetiredBuffer {
+  uint8_t* data = nullptr;
+  uint64_t base = 0;
+  uint32_t size = 0;
+  uint32_t capacity = 0;
+};
+RetiredBuffer sRetired;
+// The second buffer while it is not in use (game thread only). Keeps the capacity it grew to.
+uint8_t* sSpareData = nullptr;
+uint32_t sSpareCapacity = 0;
+
+// aleks2 (720p60 step 2): stream jobs (queue_job). end_frame_mode 2 (async) queues the gfx end of frame N and the begin
+// of frame N+1 as jobs, so the game thread goes on with frame N+1 while the worker finishes frame N. A ring: the game
+// thread fills a free slot and then publishes sJobsQueued (release); the worker reaches the job's stream position, takes
+// the function out of the slot, runs it and then publishes sJobsDone (release), which frees the slot.
+constexpr uint64_t kJobRing = 8;
+struct QueuedJob {
+  uint64_t pos = 0;
+  StreamJob fn;
+};
+std::array<QueuedJob, kJobRing> sJobs;
+std::atomic<uint64_t> sJobsQueued{0};
+std::atomic<uint64_t> sJobsDone{0};
+// 720p60 step 2b (game thread): where the last frame ended in the stream (hand_over_frame, or end_frame after the
+// synchronous drain). The game writes GX commands between aurora_end_frame and aurora_begin_frame too; they belong to
+// the next frame, so its begin job goes here, before them (720p60-4 crashed at boot: the worker translated them with no
+// frame begun, in set_logical_viewport -> get_render_target_size).
+uint64_t sFrameEndPos = 0;
+uint64_t sLastJobPos = 0;  // (game thread) jobs run in stream order: positions never go back
+
 uint64_t now_ns() noexcept {
   return static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -92,24 +133,76 @@ void notify_processed() noexcept {
   sProcessed.notify_all();
 }
 
+// 720p60 step 2: as notify_processed, for sJobsDone (same waiter count, same Dekker rule).
+void notify_jobs() noexcept {
+  if (sQuiet.load(std::memory_order_relaxed)) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (sDrainWaiters.load(std::memory_order_relaxed) == 0) {
+      return;
+    }
+  }
+  sJobsDone.notify_all();
+}
+
+// 720p60 step 2 (game thread): waits until the worker translated the stream up to `target` and ran the first `jobs`
+// jobs. Returns whether it had to wait; waitNs is then how long.
+bool wait_worker(uint64_t target, uint64_t jobs, uint64_t& waitNs) noexcept {
+  waitNs = 0;
+  if (sProcessed.load(std::memory_order_acquire) >= target && sJobsDone.load(std::memory_order_acquire) >= jobs) {
+    return false;
+  }
+  const uint64_t start = now_ns();
+  sDrainWaiters.fetch_add(1, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  for (uint64_t processed = sProcessed.load(std::memory_order_acquire); processed < target;
+       processed = sProcessed.load(std::memory_order_acquire)) {
+    sProcessed.wait(processed, std::memory_order_acquire);
+  }
+  for (uint64_t done = sJobsDone.load(std::memory_order_acquire); done < jobs;
+       done = sJobsDone.load(std::memory_order_acquire)) {
+    sJobsDone.wait(done, std::memory_order_acquire);
+  }
+  sDrainWaiters.fetch_sub(1, std::memory_order_relaxed);
+  waitNs = now_ns() - start;
+  return true;
+}
+
 void process_to(uint64_t target, std::memory_order order) noexcept {
   uint64_t processed = sProcessed.load(std::memory_order_relaxed);
   while (processed < target) {
     ProcessResult result{};
+    uint32_t size = 0;
     const uint64_t busyStart = now_ns();
+    const uint8_t* retired = nullptr;
     {
       std::lock_guard lock{sBufferMutex};
-      AURORA_ASSERT(processed >= sStreamBase && target <= sStreamBase + detail::sBufferSize,
-                    "FIFO processing range [{}, {}) is outside buffered range [{}, {})", processed, target, sStreamBase,
-                    sStreamBase + detail::sBufferSize);
-      const auto start = static_cast<uint32_t>(processed - sStreamBase);
-      const auto size = static_cast<uint32_t>(target - processed);
-      result = process(detail::sBufferData + start, size);
+      if (sRetired.data != nullptr && processed < sRetired.base + sRetired.size) {
+        // 720p60 step 1: the part of the stream the game thread wrote before the last end-of-frame swap. A swap
+        // happens between two commands, so a command never spans the two buffers.
+        AURORA_ASSERT(processed >= sRetired.base, "FIFO processing position {} is below the retired buffer [{}, {})",
+                      processed, sRetired.base, sRetired.base + sRetired.size);
+        const uint64_t end = std::min<uint64_t>(target, sRetired.base + sRetired.size);
+        size = static_cast<uint32_t>(end - processed);
+        retired = sRetired.data + (processed - sRetired.base);
+      } else {
+        AURORA_ASSERT(processed >= sStreamBase && target <= sStreamBase + detail::sBufferSize,
+                      "FIFO processing range [{}, {}) is outside buffered range [{}, {})", processed, target,
+                      sStreamBase, sStreamBase + detail::sBufferSize);
+        const auto start = static_cast<uint32_t>(processed - sStreamBase);
+        size = static_cast<uint32_t>(target - processed);
+        result = process(detail::sBufferData + start, size);
+      }
+    }
+    if (retired != nullptr) {
+      // 720p60 step 2: translated outside the lock (720p60-3 measured the game thread blocked on it at the swap). The
+      // game thread never writes, grows or frees a retired buffer; it takes it back only once sProcessed (stored
+      // below, after this call) is past its end.
+      result = process(retired, size);
     }
     stats::record_process(sStats.worker, result.bytesProcessed, now_ns() - busyStart);
-    AURORA_ASSERT(result.bytesProcessed > 0 && result.bytesProcessed <= target - processed,
+    AURORA_ASSERT(result.bytesProcessed > 0 && result.bytesProcessed <= size,
                   "FIFO processor made invalid progress: processed {} of {} remaining bytes", result.bytesProcessed,
-                  target - processed);
+                  size);
     if (result.drawDone) {
       dispatch_draw_done();
     }
@@ -117,6 +210,22 @@ void process_to(uint64_t target, std::memory_order order) noexcept {
     sProcessed.store(processed, order);
     notify_processed();
   }
+}
+
+// 720p60 step 2 (worker, or the caller without one): runs job number done + 1, whose stream position is reached.
+void run_job(uint64_t done) noexcept {
+  ZoneScopedN("FIFO stream job");
+  auto& slot = sJobs[done % kJobRing];
+  StreamJob fn = std::move(slot.fn);
+  slot.fn = nullptr;
+  const uint64_t start = now_ns();
+  if (fn) {
+    fn();
+  }
+  stats::add(sStats.worker.jobs, 1);
+  stats::add(sStats.worker.jobNs, now_ns() - start);
+  sJobsDone.store(done + 1, std::memory_order_release);
+  notify_jobs();
 }
 
 void worker_main(std::stop_token token) noexcept {
@@ -128,6 +237,17 @@ void worker_main(std::stop_token token) noexcept {
     const uint32_t event = sWorkerWake.load(std::memory_order_acquire);
     const uint64_t processed = sProcessed.load(std::memory_order_relaxed);
     const uint64_t published = sPublished.load(std::memory_order_acquire);
+    // 720p60 step 2: loaded after `published`. A job is queued before any command written after it is published, so
+    // when `published` is past a job's position, that job is visible here and runs first.
+    const uint64_t done = sJobsDone.load(std::memory_order_relaxed);
+    if (done < sJobsQueued.load(std::memory_order_acquire)) {
+      const uint64_t pos = sJobs[done % kJobRing].pos;
+      if (processed < pos) {
+        process_to(pos, std::memory_order_release);  // (queue_job published pos before queuing the job)
+      }
+      run_job(done);
+      continue;
+    }
     if (published != processed) {
       process_to(published, std::memory_order_release);
       continue;
@@ -140,7 +260,8 @@ void worker_main(std::stop_token token) noexcept {
     sWorkerSleeping.store(true, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (sWorkerWake.load(std::memory_order_relaxed) == event &&
-        sPublished.load(std::memory_order_relaxed) == processed && !token.stop_requested()) {
+        sPublished.load(std::memory_order_relaxed) == processed &&
+        sJobsQueued.load(std::memory_order_relaxed) == done && !token.stop_requested()) {
       sWorkerWake.wait(event, std::memory_order_acquire);
     }
     sWorkerSleeping.store(false, std::memory_order_relaxed);
@@ -176,12 +297,18 @@ ProcessingMode processing_mode() noexcept { return kProcessingMode; }
 void init() {
   stop_worker();
 
-  constexpr uint32_t initialCapacity = 64 * 1024;
+  constexpr uint32_t initialCapacity = kInitialCapacity;
   free(detail::sBufferData);
   detail::sBufferData = static_cast<uint8_t*>(malloc(initialCapacity));
   AURORA_ASSERT(detail::sBufferData != nullptr, "fifo::init: failed to allocate {} bytes", initialCapacity);
   detail::sBufferSize = 0;
   detail::sBufferCapacity = initialCapacity;
+  // 720p60 step 1: the second buffer is made on the first swap.
+  free(sRetired.data);
+  sRetired = {};
+  free(sSpareData);
+  sSpareData = nullptr;
+  sSpareCapacity = 0;
   detail::sInDisplayList = false;
   detail::sDlBuffer = nullptr;
   detail::sDlSize = 0;
@@ -193,18 +320,35 @@ void init() {
   sPublished.store(0, std::memory_order_relaxed);
   sProcessed.store(0, std::memory_order_relaxed);
   sWorkerWake.store(0, std::memory_order_relaxed);
+  // 720p60 step 2: no job survives a re-init (the worker is stopped above).
+  for (auto& job : sJobs) {
+    job = {};
+  }
+  sJobsQueued.store(0, std::memory_order_relaxed);
+  sJobsDone.store(0, std::memory_order_relaxed);
+  sFrameEndPos = 0;
+  sLastJobPos = 0;
 
   start_worker();
 }
 
-void shutdown() { stop_worker(); }
+void shutdown() {
+  // 720p60 step 2: a frame handed to the worker is ended (presented) before the worker stops.
+  if (sWorkerThread.joinable()) {
+    wait_for_jobs();
+  }
+  stop_worker();
+}
 
 void begin_frame() noexcept { sFrameActive = true; }
 
 void end_frame() noexcept {
   sFrameActive = false;
   clear_draw_cache(); // command_processor
+  sFrameEndPos = sStreamBase + detail::sBufferSize;  // 720p60 step 2b (after the drain: the buffer is empty)
 }
+
+void end_frame_on_worker() noexcept { clear_draw_cache(); }
 
 void write_data_grow(const void* data, uint32_t length) {
   const uint64_t needed64 = static_cast<uint64_t>(detail::sBufferSize) + length;
@@ -292,9 +436,59 @@ uint32_t end_display_list() {
 
 bool in_display_list() { return detail::sInDisplayList; }
 
+namespace {
+// 720p60 step 1 (game thread): the stream up to `target` stays readable by the worker as the retired buffer, and the game
+// thread goes on in the spare one, which starts at `target`. The previous retired buffer must be reclaimed first: there
+// is never more than one. Step 2: hand_over_frame retires too; the next hand-over or drain takes it back.
+void retire_buffer(uint64_t target) {
+  if (sSpareData == nullptr) {
+    sSpareData = static_cast<uint8_t*>(malloc(kInitialCapacity));
+    AURORA_ASSERT(sSpareData != nullptr, "fifo: failed to allocate the second stream buffer ({} bytes)",
+                  kInitialCapacity);
+    sSpareCapacity = kInitialCapacity;
+  }
+  std::lock_guard lock{sBufferMutex};
+  AURORA_ASSERT(sRetired.data == nullptr, "fifo: the retired stream buffer [{}, {}) is still in use", sRetired.base,
+                sRetired.base + sRetired.size);
+  AURORA_ASSERT(target == sStreamBase + detail::sBufferSize, "fifo: retiring at {} but the buffer ends at {}", target,
+                sStreamBase + detail::sBufferSize);
+  sRetired = {
+      .data = detail::sBufferData,
+      .base = sStreamBase,
+      .size = detail::sBufferSize,
+      .capacity = detail::sBufferCapacity,
+  };
+  detail::sBufferData = sSpareData;
+  detail::sBufferCapacity = sSpareCapacity;
+  detail::sBufferSize = 0;
+  sStreamBase = target;
+  sSpareData = nullptr;
+  sSpareCapacity = 0;
+}
+
+// 720p60 step 2 (game thread): the worker is past the retired buffer, which becomes the spare.
+void reclaim_retired() {
+  if (sRetired.data == nullptr) {
+    return;
+  }
+  AURORA_ASSERT(sProcessed.load(std::memory_order_acquire) >= sRetired.base + sRetired.size,
+                "fifo: reclaiming the retired stream buffer [{}, {}) before the worker is past it", sRetired.base,
+                sRetired.base + sRetired.size);
+  AURORA_ASSERT(sSpareData == nullptr, "fifo: a retired and a spare stream buffer at once");
+  std::lock_guard lock{sBufferMutex};
+  sSpareData = sRetired.data;
+  sSpareCapacity = sRetired.capacity;
+  sRetired = {};
+}
+} // namespace
+
 void drain(DrainSite site) {
   const DrainSite countedAs = stats::resolve_site(site, sDrainTag);
-  if (detail::sBufferSize == 0) {
+  // 720p60 step 2: with stream jobs an empty buffer is not enough to return at once: a job (the end of the previous
+  // frame, the begin of this one) or a retired buffer may still be ahead of the worker.
+  const uint64_t jobs = sJobsQueued.load(std::memory_order_relaxed);  // (game thread: the only writer)
+  if (detail::sBufferSize == 0 && sJobsDone.load(std::memory_order_acquire) >= jobs &&
+      sProcessed.load(std::memory_order_acquire) >= sStreamBase) {
     stats::record_drain(sStats.producer, countedAs, false, 0);
     return;
   }
@@ -307,6 +501,18 @@ void drain(DrainSite site) {
 
   bool waited = false;
   uint64_t waitNs = 0;
+  // 720p60 step 1: the end of frame retires this buffer before waiting (end_frame_mode double); see sEndFrameMode.
+  const bool swap = kProcessingMode == ProcessingMode::Thread && site == DrainSite::EndFrame &&
+                    sEndFrameMode.load(std::memory_order_relaxed) == 1 && detail::sBufferSize > 0;
+  if (swap) {
+    if (sRetired.data != nullptr) {
+      // Left by an async hand-over just before a switch to double: the worker must be past it first.
+      uint64_t ignored = 0;
+      wait_worker(sRetired.base + sRetired.size, 0, ignored);
+      reclaim_retired();
+    }
+    retire_buffer(target);
+  }
   switch (kProcessingMode) {
   case ProcessingMode::Drain:
   case ProcessingMode::Inline: {
@@ -319,34 +525,96 @@ void drain(DrainSite site) {
     break;
   }
   case ProcessingMode::Thread: {
-    sPublished.store(target, std::memory_order_release);
-    wake_worker();
-
-    uint64_t processed = sProcessed.load(std::memory_order_acquire);
-    if (processed < target) {
-      waited = true;
-      const uint64_t start = now_ns();
-      sDrainWaiters.fetch_add(1, std::memory_order_relaxed);
-      std::atomic_thread_fence(std::memory_order_seq_cst);
-      processed = sProcessed.load(std::memory_order_acquire);
-      while (processed < target) {
-        sProcessed.wait(processed, std::memory_order_acquire);
-        processed = sProcessed.load(std::memory_order_acquire);
-      }
-      sDrainWaiters.fetch_sub(1, std::memory_order_relaxed);
-      waitNs = now_ns() - start;
+    if (target > sPublished.load(std::memory_order_relaxed)) {
+      sPublished.store(target, std::memory_order_release);
     }
+    wake_worker();
+    // 720p60 step 2: and every job queued so far (queue_job): the worker is then idle and its state the caller's.
+    waited = wait_worker(target, jobs, waitNs);
     break;
   }
   }
   stats::record_drain(sStats.producer, countedAs, waited, waitNs);
 
-  {
+  // The worker has passed `target`, so the end of any retired buffer: it becomes the spare.
+  reclaim_retired();
+  if (!swap) {
     std::lock_guard lock{sBufferMutex};
     sStreamBase = target;
     detail::sBufferSize = 0;
   }
   sPendingDraws = 0;
+}
+
+bool async_frames_enabled() noexcept {
+  return kProcessingMode == ProcessingMode::Thread && sEndFrameMode.load(std::memory_order_relaxed) == 2;
+}
+
+namespace {
+// `pos`: a stream position no job queued before is past, and no further than what is written.
+uint64_t queue_job_at(uint64_t pos, StreamJob job) {
+  const uint64_t queued = sJobsQueued.load(std::memory_order_relaxed);  // (game thread: the only writer)
+  AURORA_ASSERT(pos <= sStreamBase + detail::sBufferSize, "fifo: job position {} is past the stream end {}", pos,
+                sStreamBase + detail::sBufferSize);
+  AURORA_ASSERT(pos >= sLastJobPos, "fifo: job position {} is before the previous job's {}", pos, sLastJobPos);
+  sLastJobPos = pos;
+  if (kProcessingMode != ProcessingMode::Thread) {
+    // No worker: the caller is the worker. Translate up to here, then run it.
+    sPublished.store(pos, std::memory_order_relaxed);
+    process_to(pos, std::memory_order_relaxed);
+    sJobs[queued % kJobRing] = {.pos = pos, .fn = std::move(job)};
+    sJobsQueued.store(queued + 1, std::memory_order_relaxed);
+    run_job(queued);
+    return queued + 1;
+  }
+  if (queued - sJobsDone.load(std::memory_order_acquire) >= kJobRing) {
+    uint64_t ignored = 0;
+    wait_worker(0, queued - kJobRing + 1, ignored);  // the ring is full: its oldest job frees a slot
+  }
+  sJobs[queued % kJobRing] = {.pos = pos, .fn = std::move(job)};
+  if (pos > sPublished.load(std::memory_order_relaxed)) {
+    stats::add(sStats.producer.publishes, 1);
+    sPublished.store(pos, std::memory_order_release);  // before the job: see worker_main
+  }
+  sPendingDraws = 0;
+  sJobsQueued.store(queued + 1, std::memory_order_release);
+  wake_worker();
+  return queued + 1;
+}
+} // namespace
+
+uint64_t queue_job(StreamJob job) { return queue_job_at(sStreamBase + detail::sBufferSize, std::move(job)); }
+
+uint64_t queue_begin_job(StreamJob job) {
+  // Before the commands written since the last frame ended (sFrameEndPos), unless some are published already: those
+  // were translated outside a frame (as in the synchronous path), so the job cannot go before them.
+  const uint64_t pos = std::max(sFrameEndPos, sPublished.load(std::memory_order_relaxed));
+  return queue_job_at(pos, std::move(job));
+}
+
+void hand_over_frame(uint64_t beginJob, StreamJob endJob) {
+  ZoneScoped;
+  const DrainSite countedAs = stats::resolve_site(DrainSite::EndFrame, sDrainTag);
+  // One frame of slack: this frame was begun on the worker (its begin job ran: the gfx frame slot and staging buffer
+  // are acquired), which also puts the worker past the previous frame's commands, so the retired buffer is free.
+  const uint64_t retiredEnd = sRetired.data != nullptr ? sRetired.base + sRetired.size : 0;
+  uint64_t waitNs = 0;
+  const bool waited = wait_worker(retiredEnd, beginJob, waitNs);
+  stats::record_drain(sStats.producer, countedAs, waited, waitNs);
+  reclaim_retired();
+  if (detail::sBufferSize > 0) {
+    retire_buffer(sStreamBase + detail::sBufferSize);
+  }
+  queue_job(std::move(endJob));
+  sFrameActive = false;
+  sFrameEndPos = sStreamBase;  // 720p60 step 2b: the retired buffer's end
+}
+
+void wait_for_jobs() {
+  // 720p60 step 2b: up to what is published only. Commands written between frames are not published (publish needs a
+  // begun frame); waiting for them hung (the host test found it after the 720p60-4 crash).
+  uint64_t ignored = 0;
+  wait_worker(sPublished.load(std::memory_order_relaxed), sJobsQueued.load(std::memory_order_relaxed), ignored);
 }
 
 stats::Counters& counters() noexcept { return sStats; }
@@ -384,6 +652,14 @@ void clear_buffer() {
 
 } // namespace aurora::gx::fifo
 
+extern "C" void aurora_gx_set_end_frame_mode(uint32_t mode) {
+  aurora::gx::fifo::sEndFrameMode.store(mode <= 2 ? mode : 0, std::memory_order_relaxed);  // 720p60 step 2: 2 = async
+}
+
+extern "C" uint32_t aurora_gx_get_end_frame_mode(void) {
+  return aurora::gx::fifo::sEndFrameMode.load(std::memory_order_relaxed);
+}
+
 extern "C" AuroraFifoDrainSite aurora_gx_fifo_set_drain_tag(AuroraFifoDrainSite tag) {
   using aurora::gx::fifo::DrainSite;
   const auto value = static_cast<unsigned>(tag);
@@ -416,4 +692,6 @@ extern "C" void aurora_gx_fifo_stats(AuroraFifoStats* out) {
     out->drain_sites[i] = {get(site.calls), get(site.waits), get(site.waitNs)};
   }
   out->processing_mode = static_cast<uint32_t>(aurora::gx::fifo::processing_mode());
+  out->jobs = get(c.worker.jobs);  // 720p60 step 2
+  out->job_ns = get(c.worker.jobNs);
 }

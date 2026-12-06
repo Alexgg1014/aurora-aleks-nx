@@ -449,21 +449,26 @@ void handle_event(SDL_Event& event) noexcept {
   RmlSDL::InputEventHandler(g_context, window::get_sdl_window(), event);
 }
 
-RecordedFrame record_frame(const webgpu::Viewport& presentViewport) noexcept {
+bool is_showing() noexcept {
   if (g_context == nullptr) {
-    return {};
+    return false;
   }
+  const int documents = g_context->GetNumDocuments();
+  for (int i = 0; i < documents; i++) {
+    const Rml::ElementDocument* document = g_context->GetDocument(i);
+    if (document != nullptr && document->IsVisible()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+RecordedFrame record_frame(const webgpu::Viewport& presentViewport) noexcept {
   // aleks2: a context with every document hidden still costs a render target,
   // a pass and a composite. That is most frames on a console, where the UI is
   // something you open rather than something that is there, so the whole pass
-  // is skipped until a document is actually showing.
-  const int documents = g_context->GetNumDocuments();
-  bool showing = false;
-  for (int i = 0; i < documents && !showing; i++) {
-    const Rml::ElementDocument* document = g_context->GetDocument(i);
-    showing = document != nullptr && document->IsVisible();
-  }
-  if (!showing) {
+  // is skipped until a document is actually showing. (720p60 step 2: is_showing.)
+  if (!is_showing()) {
     return {};
   }
 

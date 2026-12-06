@@ -54,8 +54,11 @@
 #include "gfx/texture.hpp"
 #include "gx/gx.hpp"
 #include "gx/pipeline.hpp"
+#include "gx/shader_info.hpp"
 #include "webgpu/gpu.hpp"
 #include "webgpu/gpu_timing.hpp"
+
+#include <aurora/tuning.h>
 
 #include <algorithm>
 #include <climits>
@@ -1139,11 +1142,13 @@ bool fixed_draw(const char* module, const char* vsEntry, const char* fsEntry, co
 }
 
 // aleks2 (V1): COS_DK_CACHED_UPLOAD=1 (perf-lab dk_cached_upload) makes the staging slots CPU-cached, cleaned up
-// to each op's high-water mark before the op's commands (clean_staging). Off by default: the console A/B tour decides.
+// to each op's high-water mark before the op's commands (clean_staging). On by default since 720p60 step 5 (step 4
+// A/B at 1785/460/1600: Hyrule 53.35 -> 55.59 FPS with fifo_fast=all, no visual defect); COS_DK_CACHED_UPLOAD=0
+// (perf-lab dk_cached_upload = 0) goes back to uncached slots and also disables AURORA_FIFO_FAST_UNIFORM_IN_PLACE.
 // Idea from ChanseyIsTheBest/renut_nx (c319b29, docs/deko3d-renderer.md and render-thread-proposals), used with his permission (2026-10-19).
 bool cached_upload() {
     static const bool on = [] {
-        const bool v = swdk::env_flag("COS_DK_CACHED_UPLOAD", false);
+        const bool v = swdk::env_flag("COS_DK_CACHED_UPLOAD", true);
         dklog("encoder: staging slots %s (COS_DK_CACHED_UPLOAD)", v ? "CPU-cached, cleaned per op" : "CPU-uncached");
         return v;
     }();
@@ -1170,6 +1175,8 @@ StagingMemory staging_create(size_t slot, uint64_t size) {
     snprintf(what, sizeof what, "Aurora staging slot %zu (vertices, uniforms, indices, storage, uploads)", slot);
     g_staging[slot].block = cached_upload() ? swdk::block_create_cached(uint32_t(size), what)
                                             : swdk::block_create(uint32_t(size), what);
+    // 720p60 step 5: in-place uniforms only pay off over cached staging (step 4 A/B).
+    if (cached_upload()) gx::set_fifo_fast_allowed(AURORA_FIFO_FAST_ALL);
     return {g_staging[slot].block.cpu, g_staging[slot].block.gpu};
 }
 
