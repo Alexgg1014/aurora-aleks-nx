@@ -46,7 +46,9 @@ ObjectStats g_stats;  // under g_mutex
 std::mutex g_slotMutex;
 std::vector<uint32_t> g_freedSlots;
 
-bool g_compression = false;  // COS_DK_COMPRESSION=1: hardware compression on colour render targets
+// aleks2 (720p60 step 8): on by default -- tour A/B at 1785/460/1600: -2 to -3.3 ms of GPU a frame in every zone,
+// no image difference seen; COS_DK_COMPRESSION=0 (perf-lab dk_compression = 0) turns it off.
+bool g_compression = true;  // COS_DK_COMPRESSION: hardware compression on colour render targets
 
 template <class T> T* find(std::unordered_map<const void*, T*>& map, const void* h) {
     if (!h) return nullptr;
@@ -145,8 +147,8 @@ void release_bind_group(BindGroup* g) {
 // ---- creation
 Tex* make_texture(WGPUTexture handle, const WGPUTextureDescriptor& d) {
     static bool once = [] {
-        g_compression = swdk::env_flag("COS_DK_COMPRESSION", false);
-        dklog("textures: images in the deko3d image heap; colour render targets %s (COS_DK_COMPRESSION=1)",
+        g_compression = swdk::env_flag("COS_DK_COMPRESSION", true);
+        dklog("textures: images in the deko3d image heap; colour render targets %s (COS_DK_COMPRESSION)",
               g_compression ? "with hardware compression" : "without hardware compression");
         return true;
     }();
