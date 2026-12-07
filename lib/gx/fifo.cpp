@@ -88,6 +88,15 @@ struct SpareBuffer {
 };
 std::array<SpareBuffer, kMaxRetired> sSpares;
 uint32_t sSpareCount = 0;
+// 720p60 step 13: the worker translates the game thread's live buffer outside sBufferMutex too (it held the mutex for
+// the whole translation, and the game thread's end of frame -- reclaim_retired, retire_buffer -- waited 1.5-2.8 ms a
+// frame on it; profile 720p60-18). What the worker reads is published, so the game thread never writes it (it only
+// appends past it; patch_u32 asserts the same), and a swap keeps it as a retired buffer, freed only once sProcessed is
+// past it. The one thing that moves it is write_data_grow's realloc: the worker says it is reading (sLiveReading, set
+// under the mutex), and a grow, holding the mutex so no new read starts, waits until that read is over. Dekker on
+// sGrowWaiting, as fifo_quiet: the worker notifies only when a grow waits (growing is rare: buffers keep their size).
+std::atomic<bool> sLiveReading{false};
+std::atomic<bool> sGrowWaiting{false};
 // 720p60 step 10: the slack of the next async hand-over, 1 or 2 (aurora_gx_set_frame_slack; read once per hand-over).
 std::atomic<uint32_t> sFrameSlack{1};
 uint64_t sPrevBeginJob = 0;  // (game thread) the begin job of the frame handed over last
@@ -186,6 +195,7 @@ void process_to(uint64_t target, std::memory_order order) noexcept {
     uint32_t size = 0;
     const uint64_t busyStart = now_ns();
     const uint8_t* retired = nullptr;
+    const uint8_t* live = nullptr;
     {
       std::lock_guard lock{sBufferMutex};
       // 720p60 step 10: the oldest retired buffer the worker is not past yet (they are in stream order).
@@ -210,7 +220,8 @@ void process_to(uint64_t target, std::memory_order order) noexcept {
                       sStreamBase, sStreamBase + detail::sBufferSize);
         const auto start = static_cast<uint32_t>(processed - sStreamBase);
         size = static_cast<uint32_t>(target - processed);
-        result = process(detail::sBufferData + start, size);
+        live = detail::sBufferData + start;
+        sLiveReading.store(true, std::memory_order_relaxed);  // 720p60 step 13 (under the mutex: a grow waits for it)
       }
     }
     if (retired != nullptr) {
@@ -218,6 +229,14 @@ void process_to(uint64_t target, std::memory_order order) noexcept {
       // game thread never writes, grows or frees a retired buffer; it takes it back only once sProcessed (stored
       // below, after this call) is past its end.
       result = process(retired, size);
+    } else {
+      // 720p60 step 13: the live buffer, outside the lock as well (see sLiveReading). Cleared before sProcessed moves,
+      // so whoever sees sProcessed past this range also sees the read over.
+      result = process(live, size);
+      sLiveReading.store(false, std::memory_order_seq_cst);
+      if (sGrowWaiting.load(std::memory_order_seq_cst)) {
+        sLiveReading.notify_all();
+      }
     }
     stats::record_process(sStats.worker, result.bytesProcessed, now_ns() - busyStart);
     AURORA_ASSERT(result.bytesProcessed > 0 && result.bytesProcessed <= size,
@@ -390,6 +409,13 @@ void write_data_grow(const void* data, uint32_t length) {
   };
   if (sWorkerThread.joinable()) {
     std::lock_guard lock{sBufferMutex};
+    // 720p60 step 13: the worker may be translating this buffer outside the mutex; no new read starts while it is
+    // held, so wait for the current one to end before moving the buffer.
+    sGrowWaiting.store(true, std::memory_order_seq_cst);
+    while (sLiveReading.load(std::memory_order_seq_cst)) {
+      sLiveReading.wait(true, std::memory_order_seq_cst);
+    }
+    sGrowWaiting.store(false, std::memory_order_relaxed);
     grow();
   } else {
     grow();
