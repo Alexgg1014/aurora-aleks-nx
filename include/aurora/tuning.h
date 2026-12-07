@@ -269,6 +269,16 @@ uint32_t aurora_gx_get_end_frame_mode(void);
  * with a simulation tick, whose GXDrawDone waits for everything). Other values: 2 and above mean 2, 0 means 1. */
 void aurora_gx_set_frame_slack(uint32_t frames);
 uint32_t aurora_gx_get_frame_slack(void);
+
+// aleks2 (720p60 step 12): the RmlUi layer may be reused for this frame. With an RmlUi document showing, a frame ends
+// synchronously: RmlUi records on the game thread, after the FIFO worker has finished the frame. When the game says
+// the only document showing has not changed since its last recording (a passive overlay: the FPS counter between
+// two label refreshes), the frame ends asynchronously and presents the layer recorded last, as it is. Only one
+// document visible, the layer an overlay (no backdrop), the same size. Applies to the next aurora_end_frame, then
+// resets: the game says so every frame. Game thread.
+void aurora_rmlui_set_layer_reusable(bool reusable);
+// Frames that ended asynchronously over a reused RmlUi layer, since start-up.
+uint64_t aurora_rmlui_reused_frames(void);
 /* aleks2 (V1-rc8): texture-replacement cache budget in MB (0 = platform default: 640 on Switch, 4096 elsewhere). */
 void aurora_gx_set_texrep_budget_mb(uint32_t mb);
 uint32_t aurora_gx_get_texrep_budget_mb(void);

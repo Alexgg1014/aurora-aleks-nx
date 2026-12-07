@@ -1,7 +1,9 @@
 #include <aurora/aurora.h>
 #include <aurora/time.hpp>
+#include <aurora/tuning.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <utility>
 
 #ifdef AURORA_ENABLE_GX
@@ -259,11 +261,31 @@ uint64_t g_asyncBeginJob = 0;
 gfx::EndFrameCallback make_present_callback(wgpu::BindGroup rmlBindGroup, bool rmlOverlay, webgpu::Viewport viewport,
                                             int64_t latencyInputNs, imgui::DrawData imguiDrawData);
 
-// Whether this frame's end can run on the FIFO worker: RmlUi records on the game thread.
-bool can_end_frame_async() noexcept {
+// aleks2 (720p60 step 12): aurora_rmlui_set_layer_reusable, for the next end_frame (game thread).
+bool g_rmlLayerReusable = false;
+std::atomic<uint64_t> g_rmlReusedFrames{0};
+
+// Whether this frame's end can run on the FIFO worker: RmlUi records on the game thread. With a document showing,
+// only when the game said its layer can be reused as recorded last (step 12); `rmlLayer` is then that layer.
+bool can_end_frame_async(const webgpu::Viewport& viewport, wgpu::BindGroup& rmlLayer, bool& rmlOverlay) noexcept {
+  const bool reusable = std::exchange(g_rmlLayerReusable, false);
 #if AURORA_ENABLE_RMLUI
-  return !rmlui::is_showing();
+  if (!rmlui::is_showing()) {
+    return true;
+  }
+  rmlui::RecordedFrame last;
+  if (!reusable || !rmlui::reusable_layer(viewport, last)) {
+    return false;
+  }
+  rmlLayer = std::move(last.bindGroup);
+  rmlOverlay = last.overlay;
+  g_rmlReusedFrames.fetch_add(1, std::memory_order_relaxed);
+  return true;
 #else
+  (void)reusable;
+  (void)viewport;
+  (void)rmlLayer;
+  (void)rmlOverlay;
   return true;
 #endif
 }
@@ -319,15 +341,20 @@ void end_frame() noexcept {
 #ifdef AURORA_ENABLE_GX
   // 720p60 step 2: an async frame is handed to the FIFO worker, which ends it after its last command (what the
   // synchronous path below does after its drain, in the same order) while the game thread goes on.
-  if (const uint64_t beginJob = std::exchange(g_asyncBeginJob, 0); beginJob != 0 && can_end_frame_async()) {
+  const uint64_t beginJob = std::exchange(g_asyncBeginJob, 0);
+  wgpu::BindGroup asyncRmlLayer;
+  bool asyncRmlOverlay = false;
+  const auto& asyncPresentSource = webgpu::present_source();
+  const auto asyncViewport = webgpu::calculate_present_viewport(webgpu::g_graphicsConfig.surfaceConfiguration.width,
+                                                                webgpu::g_graphicsConfig.surfaceConfiguration.height,
+                                                                asyncPresentSource.size.width,
+                                                                asyncPresentSource.size.height);
+  if (beginJob != 0 && can_end_frame_async(asyncViewport, asyncRmlLayer, asyncRmlOverlay)) {
     auto imguiDrawData = imgui::freeze();
-    const auto& presentSource = webgpu::present_source();
-    const auto viewport = webgpu::calculate_present_viewport(webgpu::g_graphicsConfig.surfaceConfiguration.width,
-                                                             webgpu::g_graphicsConfig.surfaceConfiguration.height,
-                                                             presentSource.size.width, presentSource.size.height);
     const int64_t latencyInputNs = gfx::latency_take_input();
     gx::fifo::hand_over_frame(
-        beginJob, [callback = make_present_callback({}, false, viewport, latencyInputNs, std::move(imguiDrawData))] {
+        beginJob, [callback = make_present_callback(std::move(asyncRmlLayer), asyncRmlOverlay, asyncViewport,
+                                                    latencyInputNs, std::move(imguiDrawData))] {
           gx::fifo::end_frame_on_worker();
           gx::texture::end_frame();
           gfx::finish();
@@ -614,6 +641,9 @@ void aurora_shutdown() { aurora::shutdown(); }
 const AuroraEvent* aurora_update() { return aurora::update(); }
 bool aurora_begin_frame() { return aurora::begin_frame(); }
 void aurora_end_frame() { aurora::end_frame(); }
+// aleks2 (720p60 step 12): tuning.h
+void aurora_rmlui_set_layer_reusable(bool reusable) { aurora::g_rmlLayerReusable = reusable; }
+uint64_t aurora_rmlui_reused_frames(void) { return aurora::g_rmlReusedFrames.load(std::memory_order_relaxed); }
 AuroraBackend aurora_get_backend() { return aurora::g_config.desiredBackend; }
 const AuroraBackend* aurora_get_available_backends(size_t* count) {
 #if defined(AURORA_GFX_DEKO3D)
