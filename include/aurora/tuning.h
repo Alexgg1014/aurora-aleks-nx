@@ -262,6 +262,13 @@ void aurora_gx_set_fifo_quiet(bool on);
  * Other values mean 0. Can change at any time; read once per frame. */
 void aurora_gx_set_end_frame_mode(uint32_t mode);
 uint32_t aurora_gx_get_end_frame_mode(void);
+/* aleks2 (720p60 step 10): the slack of the next async hand-over (end_frame_mode 2). 1 (the default) = aurora_end_frame
+ * waits until the worker has begun this frame, so is done with the previous one; 2 = it waits only until the worker
+ * has begun the previous frame, so the game thread may run up to two frames ahead of the worker. The caller sets it
+ * per frame (Dusklight: 2 at the end of a frame that exists only because of interpolation, the next frame being one
+ * with a simulation tick, whose GXDrawDone waits for everything). Other values: 2 and above mean 2, 0 means 1. */
+void aurora_gx_set_frame_slack(uint32_t frames);
+uint32_t aurora_gx_get_frame_slack(void);
 /* aleks2 (V1-rc8): texture-replacement cache budget in MB (0 = platform default: 640 on Switch, 4096 elsewhere). */
 void aurora_gx_set_texrep_budget_mb(uint32_t mb);
 uint32_t aurora_gx_get_texrep_budget_mb(void);

@@ -75,10 +75,22 @@ struct RetiredBuffer {
   uint32_t size = 0;
   uint32_t capacity = 0;
 };
-RetiredBuffer sRetired;
-// The second buffer while it is not in use (game thread only). Keeps the capacity it grew to.
-uint8_t* sSpareData = nullptr;
-uint32_t sSpareCapacity = 0;
+// 720p60 step 10: up to two, oldest first -- two frames of slack (aurora_gx_set_frame_slack): the game thread may end
+// a frame while the worker is still on the frame before. Entries and count guarded by sBufferMutex (the game thread,
+// their only writer, reads them without it).
+constexpr uint32_t kMaxRetired = 2;
+std::array<RetiredBuffer, kMaxRetired> sRetired;
+uint32_t sRetiredCount = 0;
+// The buffers not in use (game thread only). Each keeps the capacity it grew to.
+struct SpareBuffer {
+  uint8_t* data = nullptr;
+  uint32_t capacity = 0;
+};
+std::array<SpareBuffer, kMaxRetired> sSpares;
+uint32_t sSpareCount = 0;
+// 720p60 step 10: the slack of the next async hand-over, 1 or 2 (aurora_gx_set_frame_slack; read once per hand-over).
+std::atomic<uint32_t> sFrameSlack{1};
+uint64_t sPrevBeginJob = 0;  // (game thread) the begin job of the frame handed over last
 
 // aleks2 (720p60 step 2): stream jobs (queue_job). end_frame_mode 2 (async) queues the gfx end of frame N and the begin
 // of frame N+1 as jobs, so the game thread goes on with frame N+1 while the worker finishes frame N. A ring: the game
@@ -176,14 +188,22 @@ void process_to(uint64_t target, std::memory_order order) noexcept {
     const uint8_t* retired = nullptr;
     {
       std::lock_guard lock{sBufferMutex};
-      if (sRetired.data != nullptr && processed < sRetired.base + sRetired.size) {
-        // 720p60 step 1: the part of the stream the game thread wrote before the last end-of-frame swap. A swap
-        // happens between two commands, so a command never spans the two buffers.
-        AURORA_ASSERT(processed >= sRetired.base, "FIFO processing position {} is below the retired buffer [{}, {})",
-                      processed, sRetired.base, sRetired.base + sRetired.size);
-        const uint64_t end = std::min<uint64_t>(target, sRetired.base + sRetired.size);
+      // 720p60 step 10: the oldest retired buffer the worker is not past yet (they are in stream order).
+      const RetiredBuffer* r = nullptr;
+      for (uint32_t i = 0; i < sRetiredCount; ++i) {
+        if (processed < sRetired[i].base + sRetired[i].size) {
+          r = &sRetired[i];
+          break;
+        }
+      }
+      if (r != nullptr) {
+        // 720p60 step 1: the part of the stream the game thread wrote before an end-of-frame swap. A swap
+        // happens between two commands, so a command never spans two buffers.
+        AURORA_ASSERT(processed >= r->base, "FIFO processing position {} is below the retired buffer [{}, {})",
+                      processed, r->base, r->base + r->size);
+        const uint64_t end = std::min<uint64_t>(target, r->base + r->size);
         size = static_cast<uint32_t>(end - processed);
-        retired = sRetired.data + (processed - sRetired.base);
+        retired = r->data + (processed - r->base);
       } else {
         AURORA_ASSERT(processed >= sStreamBase && target <= sStreamBase + detail::sBufferSize,
                       "FIFO processing range [{}, {}) is outside buffered range [{}, {})", processed, target,
@@ -304,11 +324,17 @@ void init() {
   detail::sBufferSize = 0;
   detail::sBufferCapacity = initialCapacity;
   // 720p60 step 1: the second buffer is made on the first swap.
-  free(sRetired.data);
+  for (uint32_t i = 0; i < sRetiredCount; ++i) {
+    free(sRetired[i].data);
+  }
   sRetired = {};
-  free(sSpareData);
-  sSpareData = nullptr;
-  sSpareCapacity = 0;
+  sRetiredCount = 0;
+  for (uint32_t i = 0; i < sSpareCount; ++i) {
+    free(sSpares[i].data);
+  }
+  sSpares = {};
+  sSpareCount = 0;
+  sPrevBeginJob = 0;
   detail::sInDisplayList = false;
   detail::sDlBuffer = nullptr;
   detail::sDlSize = 0;
@@ -441,45 +467,52 @@ namespace {
 // thread goes on in the spare one, which starts at `target`. The previous retired buffer must be reclaimed first: there
 // is never more than one. Step 2: hand_over_frame retires too; the next hand-over or drain takes it back.
 void retire_buffer(uint64_t target) {
-  if (sSpareData == nullptr) {
-    sSpareData = static_cast<uint8_t*>(malloc(kInitialCapacity));
-    AURORA_ASSERT(sSpareData != nullptr, "fifo: failed to allocate the second stream buffer ({} bytes)",
-                  kInitialCapacity);
-    sSpareCapacity = kInitialCapacity;
+  SpareBuffer spare;
+  if (sSpareCount > 0) {
+    spare = sSpares[--sSpareCount];
+    sSpares[sSpareCount] = {};
+  } else {
+    spare.data = static_cast<uint8_t*>(malloc(kInitialCapacity));
+    AURORA_ASSERT(spare.data != nullptr, "fifo: failed to allocate another stream buffer ({} bytes)", kInitialCapacity);
+    spare.capacity = kInitialCapacity;
   }
   std::lock_guard lock{sBufferMutex};
-  AURORA_ASSERT(sRetired.data == nullptr, "fifo: the retired stream buffer [{}, {}) is still in use", sRetired.base,
-                sRetired.base + sRetired.size);
+  AURORA_ASSERT(sRetiredCount < kMaxRetired, "fifo: {} retired stream buffers already in use", sRetiredCount);
   AURORA_ASSERT(target == sStreamBase + detail::sBufferSize, "fifo: retiring at {} but the buffer ends at {}", target,
                 sStreamBase + detail::sBufferSize);
-  sRetired = {
+  sRetired[sRetiredCount++] = {
       .data = detail::sBufferData,
       .base = sStreamBase,
       .size = detail::sBufferSize,
       .capacity = detail::sBufferCapacity,
   };
-  detail::sBufferData = sSpareData;
-  detail::sBufferCapacity = sSpareCapacity;
+  detail::sBufferData = spare.data;
+  detail::sBufferCapacity = spare.capacity;
   detail::sBufferSize = 0;
   sStreamBase = target;
-  sSpareData = nullptr;
-  sSpareCapacity = 0;
 }
 
-// 720p60 step 2 (game thread): the worker is past the retired buffer, which becomes the spare.
+// 720p60 step 2 (game thread): every retired buffer the worker is past becomes a spare (step 10: oldest first; the
+// others stay retired).
 void reclaim_retired() {
-  if (sRetired.data == nullptr) {
-    return;
-  }
-  AURORA_ASSERT(sProcessed.load(std::memory_order_acquire) >= sRetired.base + sRetired.size,
-                "fifo: reclaiming the retired stream buffer [{}, {}) before the worker is past it", sRetired.base,
-                sRetired.base + sRetired.size);
-  AURORA_ASSERT(sSpareData == nullptr, "fifo: a retired and a spare stream buffer at once");
+  const uint64_t processed = sProcessed.load(std::memory_order_acquire);
   std::lock_guard lock{sBufferMutex};
-  sSpareData = sRetired.data;
-  sSpareCapacity = sRetired.capacity;
-  sRetired = {};
+  uint32_t done = 0;
+  while (done < sRetiredCount && processed >= sRetired[done].base + sRetired[done].size) {
+    AURORA_ASSERT(sSpareCount < kMaxRetired, "fifo: {} spare stream buffers already", sSpareCount);
+    sSpares[sSpareCount++] = {.data = sRetired[done].data, .capacity = sRetired[done].capacity};
+    ++done;
+  }
+  for (uint32_t i = done; i < sRetiredCount; ++i) {
+    sRetired[i - done] = sRetired[i];
+  }
+  for (uint32_t i = sRetiredCount - done; i < sRetiredCount; ++i) {
+    sRetired[i] = {};
+  }
+  sRetiredCount -= done;
 }
+
+uint64_t retired_end(uint32_t i) { return sRetired[i].base + sRetired[i].size; }
 } // namespace
 
 void drain(DrainSite site) {
@@ -505,10 +538,10 @@ void drain(DrainSite site) {
   const bool swap = kProcessingMode == ProcessingMode::Thread && site == DrainSite::EndFrame &&
                     sEndFrameMode.load(std::memory_order_relaxed) == 1 && detail::sBufferSize > 0;
   if (swap) {
-    if (sRetired.data != nullptr) {
-      // Left by an async hand-over just before a switch to double: the worker must be past it first.
+    if (sRetiredCount > 0) {
+      // Left by an async hand-over just before a switch to double: the worker must be past them first.
       uint64_t ignored = 0;
-      wait_worker(sRetired.base + sRetired.size, 0, ignored);
+      wait_worker(retired_end(sRetiredCount - 1), 0, ignored);
       reclaim_retired();
     }
     retire_buffer(target);
@@ -536,8 +569,9 @@ void drain(DrainSite site) {
   }
   stats::record_drain(sStats.producer, countedAs, waited, waitNs);
 
-  // The worker has passed `target`, so the end of any retired buffer: it becomes the spare.
+  // The worker has passed `target`, so the end of any retired buffer: they become spares.
   reclaim_retired();
+  AURORA_ASSERT(sRetiredCount == 0 || swap, "fifo: a retired stream buffer left after a drain");
   if (!swap) {
     std::lock_guard lock{sBufferMutex};
     sStreamBase = target;
@@ -597,11 +631,24 @@ void hand_over_frame(uint64_t beginJob, StreamJob endJob) {
   const DrainSite countedAs = stats::resolve_site(DrainSite::EndFrame, sDrainTag);
   // One frame of slack: this frame was begun on the worker (its begin job ran: the gfx frame slot and staging buffer
   // are acquired), which also puts the worker past the previous frame's commands, so the retired buffer is free.
-  const uint64_t retiredEnd = sRetired.data != nullptr ? sRetired.base + sRetired.size : 0;
+  // 720p60 step 10: two frames of slack (aurora_gx_set_frame_slack 2): only the previous frame must have begun, and
+  // the worker be past the frame before it; the previous frame's commands may still be in their retired buffer.
+  const bool two = sFrameSlack.load(std::memory_order_relaxed) >= 2 && sPrevBeginJob != 0;
+  uint64_t target = 0;
+  uint64_t jobs = beginJob;
+  if (two) {
+    target = sRetiredCount >= 2 ? retired_end(sRetiredCount - 2) : 0;
+    jobs = sPrevBeginJob;
+  } else if (sRetiredCount > 0) {
+    target = retired_end(sRetiredCount - 1);
+  }
   uint64_t waitNs = 0;
-  const bool waited = wait_worker(retiredEnd, beginJob, waitNs);
+  const bool waited = wait_worker(target, jobs, waitNs);
   stats::record_drain(sStats.producer, countedAs, waited, waitNs);
   reclaim_retired();
+  AURORA_ASSERT(sRetiredCount < kMaxRetired, "fifo: {} retired stream buffers after the hand-over wait",
+                sRetiredCount);
+  sPrevBeginJob = beginJob;
   if (detail::sBufferSize > 0) {
     retire_buffer(sStreamBase + detail::sBufferSize);
   }
@@ -651,6 +698,14 @@ void clear_buffer() {
 }
 
 } // namespace aurora::gx::fifo
+
+extern "C" void aurora_gx_set_frame_slack(uint32_t frames) {
+  aurora::gx::fifo::sFrameSlack.store(frames >= 2 ? 2u : 1u, std::memory_order_relaxed);  // 720p60 step 10
+}
+
+extern "C" uint32_t aurora_gx_get_frame_slack(void) {
+  return aurora::gx::fifo::sFrameSlack.load(std::memory_order_relaxed);
+}
 
 extern "C" void aurora_gx_set_end_frame_mode(uint32_t mode) {
   aurora::gx::fifo::sEndFrameMode.store(mode <= 2 ? mode : 0, std::memory_order_relaxed);  // 720p60 step 2: 2 = async
