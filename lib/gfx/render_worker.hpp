@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -51,10 +52,20 @@ public:
 private:
   size_t m_capacity = 0;
   mutable std::mutex m_mutex;
-  std::condition_variable m_notEmpty;
   std::condition_variable m_notFull;
+  size_t m_fullWaiters = 0; // producers waiting on m_notFull (under m_mutex): a pop notifies only when there are some
   std::deque<QueueItem> m_items;
   bool m_closed = false;
+  // aleks2 (720p60 step 15): the consumer sleeps on its own mutex and condition variable, not on m_mutex. On Horizon
+  // a woken condvar waiter is handed its mutex before it runs, so with one shared mutex the producer's next push
+  // blocked (svcArbitrateLock) until the render worker was scheduled: 2.4 % of the FIFO worker's time at Hyrule
+  // Field. m_seq counts pushes and closes; a producer wakes the consumer only when it is asleep (m_sleeping), and only
+  // the first such producer takes m_wakeMutex.
+  std::atomic<uint64_t> m_seq{0};
+  std::atomic<bool> m_sleeping{false};
+  std::mutex m_wakeMutex;
+  std::condition_variable m_wake;
+  void wake_consumer();
 };
 
 class FrameSlotPool {
