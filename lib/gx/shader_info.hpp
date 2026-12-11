@@ -29,6 +29,9 @@ struct FifoFastCounters {
 };
 extern std::atomic<uint32_t> g_fifoFast;
 extern FifoFastCounters g_fifoFastStats;
+// 720p60 step 5: caps the requested AURORA_FIFO_FAST_* mask (command_processor.cpp). The default allows all but
+// UNIFORM_IN_PLACE; dk::staging_create allows everything once the staging slots are CPU-cached.
+void set_fifo_fast_allowed(uint32_t mask) noexcept;
 
 namespace testing {
 // Host tests only: clears the tracker and the mismatch latch, which otherwise lasts

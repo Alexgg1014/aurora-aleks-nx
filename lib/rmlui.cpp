@@ -449,21 +449,50 @@ void handle_event(SDL_Event& event) noexcept {
   RmlSDL::InputEventHandler(g_context, window::get_sdl_window(), event);
 }
 
-RecordedFrame record_frame(const webgpu::Viewport& presentViewport) noexcept {
-  if (g_context == nullptr) {
-    return {};
+// aleks2 (720p60 step 12): the last layer record_frame returned, and at what size (reusable_layer).
+RecordedFrame s_lastLayer;
+Rml::Vector2i s_lastLayerDim{0, 0};
+
+bool reusable_layer(const webgpu::Viewport& presentViewport, RecordedFrame& out) noexcept {
+  if (g_context == nullptr || !s_lastLayer.bindGroup || !s_lastLayer.overlay) {
+    return false;
   }
+  int visible = 0;
+  const int documents = g_context->GetNumDocuments();
+  for (int i = 0; i < documents; i++) {
+    const Rml::ElementDocument* document = g_context->GetDocument(i);
+    if (document != nullptr && document->IsVisible()) {
+      ++visible;
+    }
+  }
+  if (visible != 1 || dimensions_from_viewport(presentViewport) != s_lastLayerDim) {
+    return false;
+  }
+  out = s_lastLayer;
+  return true;
+}
+
+bool is_showing() noexcept {
+  if (g_context == nullptr) {
+    return false;
+  }
+  const int documents = g_context->GetNumDocuments();
+  for (int i = 0; i < documents; i++) {
+    const Rml::ElementDocument* document = g_context->GetDocument(i);
+    if (document != nullptr && document->IsVisible()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+RecordedFrame record_frame(const webgpu::Viewport& presentViewport) noexcept {
   // aleks2: a context with every document hidden still costs a render target,
   // a pass and a composite. That is most frames on a console, where the UI is
   // something you open rather than something that is there, so the whole pass
-  // is skipped until a document is actually showing.
-  const int documents = g_context->GetNumDocuments();
-  bool showing = false;
-  for (int i = 0; i < documents && !showing; i++) {
-    const Rml::ElementDocument* document = g_context->GetDocument(i);
-    showing = document != nullptr && document->IsVisible();
-  }
-  if (!showing) {
+  // is skipped until a document is actually showing. (720p60 step 2: is_showing.)
+  s_lastLayer = {};  // aleks2 (720p60 step 12): set again below only when this recording succeeds
+  if (!is_showing()) {
     return {};
   }
 
@@ -491,10 +520,12 @@ RecordedFrame record_frame(const webgpu::Viewport& presentViewport) noexcept {
     // We didn't render anything
     return {};
   }
-  return {
+  s_lastLayer = {
       .bindGroup = s_renderTargetCopyBindGroup,
       .overlay = !needsBackdrop,
   };
+  s_lastLayerDim = dim;
+  return s_lastLayer;
 }
 
 void shutdown() noexcept {
@@ -508,5 +539,6 @@ void shutdown() noexcept {
   g_context = nullptr;
   s_renderTarget = {};
   s_renderTargetCopyBindGroup = {};
+  s_lastLayer = {};
 }
 } // namespace aurora::rmlui

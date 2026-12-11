@@ -72,7 +72,9 @@ std::array<std::atomic<BufferMapState>, StagingBufferCount> g_mappingStates;
 constexpr size_t DekoStagingCount = FrameSlotCount + 1;
 std::array<dk::StagingMemory, StagingBufferCount> g_dkStaging;
 #endif
-uint32_t g_frameIndex = UINT32_MAX;
+// aleks2 (720p60 step 2): atomic, since with end_frame_mode async the FIFO worker advances it while game-thread
+// code (the mods' gfx service) reads current_frame(). Relaxed: a reader gets this frame or the one before.
+std::atomic<uint32_t> g_frameIndex{UINT32_MAX};
 
 std::array<FramePacket, FrameSlotCount> g_framePackets;
 uint64_t g_nextFrameId = 1;
@@ -420,7 +422,7 @@ void unregister_encoder_task_type(EncoderTaskId type) noexcept {
 }
 
 void initialize() {
-  g_frameIndex = 0;
+  g_frameIndex.store(0, std::memory_order_relaxed);
   g_processEventsQueued.store(false, std::memory_order_release);
   g_lastPresentNs.store(0, std::memory_order_release);
   g_presentPeriodNs.store(0, std::memory_order_release);
@@ -635,7 +637,7 @@ void shutdown() {
   g_resources.staticBindGroupLayout = {};
   g_resources.uniformBindGroup = {};
   g_resources.uniformBindGroupLayout = {};
-  g_frameIndex = UINT32_MAX;
+  g_frameIndex.store(UINT32_MAX, std::memory_order_relaxed);
   g_frameSlots.reset();
   g_stagingSlots.reset();
   for (auto& state : g_mappingStates) {
@@ -643,12 +645,15 @@ void shutdown() {
   }
 }
 
-bool wait_for_staging_buffer(size_t slot) {
+// gpuWaited: set when deko3d had to wait for the GPU here. Its slots are marked Mapped at once
+// (map_staging_buffer), so the caller's map-state check alone never sees this wait.
+bool wait_for_staging_buffer(size_t slot, bool& gpuWaited) {
   ZoneScopedN("Wait for buffer map");
 #if defined(AURORA_GFX_DEKO3D)
   if (dk::active()) {
     // the GPU finished the last frame that read the slot (deko3d's "map")
     while (!dk::staging_ready(slot)) {
+      gpuWaited = true;
       wait_for_gpu_progress(std::chrono::microseconds{200});
     }
     return true;
@@ -687,6 +692,11 @@ struct WaitCounter {
 };
 WaitCounter g_frameSlotWaits;
 WaitCounter g_stagingWaits;
+// aleks2 (720p60 step 2): the part of the two above waited on the FIFO worker (begin_frame(true)), and those frames.
+WaitCounter g_frameSlotWaitsWorker;
+WaitCounter g_stagingWaitsWorker;
+std::atomic<uint64_t> g_asyncFrames{0};
+bool g_beginOnWorker = false;  // set by begin_frame for the two acquires below; begin_frame never runs on two threads
 } // namespace
 
 size_t acquire_frame_slot() {
@@ -699,6 +709,9 @@ size_t acquire_frame_slot() {
       const double waitMs = std::chrono::duration<double, std::milli>{waitDuration}.count();
       TracyPlot("aurora: frameSlotWaitMs", waitMs);
       g_frameSlotWaits.record(waitDuration, waited);
+      if (g_beginOnWorker) {
+        g_frameSlotWaitsWorker.record(waitDuration, waited);
+      }
       return *slot;
     }
     waited = true;
@@ -714,8 +727,12 @@ std::optional<size_t> acquire_mapped_staging_buffer() {
     if (auto slot = g_stagingSlots.try_acquire()) {
       // Mapped already unless the GPU still holds it: that wait counts too.
       waited = waited || g_mappingStates[*slot].load(std::memory_order_acquire) != BufferMapState::Mapped;
-      const bool mapped = wait_for_staging_buffer(*slot);
-      g_stagingWaits.record(PresentClock::now() - waitStart, waited);
+      const bool mapped = wait_for_staging_buffer(*slot, waited);
+      const auto stagingWait = PresentClock::now() - waitStart;
+      g_stagingWaits.record(stagingWait, waited);
+      if (g_beginOnWorker) {
+        g_stagingWaitsWorker.record(stagingWait, waited);
+      }
       if (mapped) {
         return *slot;
       }
@@ -727,9 +744,13 @@ std::optional<size_t> acquire_mapped_staging_buffer() {
   }
 }
 
-bool begin_frame() {
+bool begin_frame(bool onWorker) {
   ZoneScoped;
   // pace_frame_start();
+  g_beginOnWorker = onWorker;
+  if (onWorker) {
+    g_asyncFrames.fetch_add(1, std::memory_order_relaxed);
+  }
   const size_t frameSlot = acquire_frame_slot();
   const auto stagingSlot = acquire_mapped_staging_buffer();
   if (!stagingSlot) {
@@ -740,7 +761,7 @@ bool begin_frame() {
   auto& frame = g_framePackets[frameSlot];
   frame = {};
   frame.frameId = g_nextFrameId++;
-  frame.frameIndex = g_frameIndex;
+  frame.frameIndex = g_frameIndex.load(std::memory_order_relaxed);
   frame.stagingBuffer = *stagingSlot;
   size_t bufferOffset = 0;
   const auto& stagingBuf = g_stagingBuffers[*stagingSlot];
@@ -800,7 +821,7 @@ void end_frame(EndFrameCallback callback) {
   const size_t frameSlot = recorded.frameSlot;
   const uint64_t frameId = frame.frameId;
   end_pipeline_frame();
-  ++g_frameIndex;
+  g_frameIndex.fetch_add(1, std::memory_order_relaxed);
 
   const size_t stagingSlot = frame.stagingBuffer;
   render_worker::enqueue_end_frame(frameId, [frameSlot, stagingSlot, callback = std::move(callback)]() mutable {
@@ -849,7 +870,7 @@ void end_frame(EndFrameCallback callback) {
   });
 }
 
-uint32_t current_frame() noexcept { return g_frameIndex; }
+uint32_t current_frame() noexcept { return g_frameIndex.load(std::memory_order_relaxed); }
 
 void after_submit() noexcept { depth_peek::after_submit(); }
 
@@ -973,6 +994,9 @@ void aurora_gfx_frame_wait_stats(AuroraFrameWaitStats* out) {
       .staging_wait_ns = g_stagingWaits.waitNs.load(r),
       .render_items = render_worker::items_run(),
       .render_work_ns = render_worker::work_ns(),
+      .frame_slot_wait_ns_worker = g_frameSlotWaitsWorker.waitNs.load(r),
+      .staging_wait_ns_worker = g_stagingWaitsWorker.waitNs.load(r),
+      .async_frames = g_asyncFrames.load(r),
   };
 }
 float aurora_get_fps() { return aurora::gfx::calculate_fps(); }
@@ -999,3 +1023,11 @@ void aurora_gfx_render_cpu_stats(AuroraRenderCpuStats* out) {
   }
 #endif
 }
+
+#if !defined(AURORA_GFX_DEKO3D)
+// aleks2 (720p60 step 7): GPU groups are deko3d's (lib/deko/dk_encode.cpp); other renderers have none.
+extern "C" size_t aurora_gfx_gpu_groups(AuroraGpuGroup*, size_t, uint64_t* frames) {
+  if (frames != nullptr) *frames = 0;
+  return 0;
+}
+#endif

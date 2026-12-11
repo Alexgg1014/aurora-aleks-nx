@@ -30,6 +30,12 @@ volatile PPCWGPipe GXWGFifo : GXFIFO_ADDR;
 
 #ifdef TARGET_PC
 
+// aleks2 (720p60 step 16): appends vertex data already in the stream's encoding -- each vertex's attributes in the
+// order of the current vertex descriptor, multi-byte components big-endian, as GXPosition3f32 and the others write
+// them -- in one append. Between GXBegin and GXEnd only. The grass and flower batches send a whole blade with it
+// instead of four or five calls per vertex.
+void GXVertexBlock(const void* data, u32 size);
+
 void GXPosition3f32(f32 x, f32 y, f32 z);
 void GXPosition3u16(u16 x, u16 y, u16 z);
 void GXPosition3s16(s16 x, s16 y, s16 z);

@@ -91,6 +91,9 @@ void GXEnd() {
   }
 }
 
+// aleks2 (720p60 step 16): see GXVert.h.
+void GXVertexBlock(const void* data, u32 size) { aurora::gx::fifo::write_data(data, size); }
+
 // aleks2 (V1-rc12): the immediate-mode attributes the game sends per vertex (grass, particles, 2D) go to the FIFO
 // in one append each: the same bytes, one capacity check and one size update instead of one per component (the
 // console profile had GXPosition3f32 + GXColor4u8 at ~6 % of the game thread in Castle Town).

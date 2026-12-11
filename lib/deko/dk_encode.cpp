@@ -54,8 +54,11 @@
 #include "gfx/texture.hpp"
 #include "gx/gx.hpp"
 #include "gx/pipeline.hpp"
+#include "gx/shader_info.hpp"
 #include "webgpu/gpu.hpp"
 #include "webgpu/gpu_timing.hpp"
+
+#include <aurora/tuning.h>
 
 #include <algorithm>
 #include <climits>
@@ -156,6 +159,7 @@ std::unordered_map<std::string, uint16_t> g_groupIds;     // render worker
 uint16_t g_frameMarker = 0;  // the frame's last marker's group, 0 before its first
 uint16_t g_openGroup = 0;    // the group of the EFB segment being recorded
 uint64_t g_segDrawsStart = 0;
+uint64_t g_groupFrames = 0;  // 720p60 step 7: frames added to g_groups (guarded by g_groupMutex)
 
 uint16_t intern_group(std::string_view name) {
     if (name.empty()) name = "(unlabelled)";
@@ -221,6 +225,7 @@ void read_marks(uint64_t frame) {
             g_stats.gpuTotalNs += uint64_t(double(dkTimestampToNs(ts[m.count - 1] - ts[0])) * g_clock.factor);
             g_stats.gpuFrames++;
             std::lock_guard<std::mutex> lock(g_groupMutex);
+            g_groupFrames++;
             for (uint32_t i = 1; i < m.count; i++) {
                 if (m.group[i] >= g_groups.size()) continue;
                 AuroraSwitchGpuGroup& g = g_groups[m.group[i]];
@@ -1014,19 +1019,23 @@ void encode_pass(FramePacket& frame, RenderPass& pass) {
             }
             break;
         case CommandType::DebugMarker:
-#ifdef AURORA_GFX_DEBUG_GROUPS
+#if defined(AURORA_GFX_DEBUG_GROUPS)
             if (g_gpuTimers && c.data.debugMarkerIndex < frame.debugMarkers.size()) {
+                const std::string_view label = frame.debugMarkers[c.data.debugMarkerIndex];
+#else
+            // 720p60 step 7c: an interned label (recording.cpp), safe to read while the frame is still recorded
+            (void)frame;
+            if (g_gpuTimers && c.data.debugMarkerLabel != nullptr) {
+                const std::string_view label = c.data.debugMarkerLabel;
+#endif
                 // the draws after it form a new group
-                const uint16_t g = intern_group(frame.debugMarkers[c.data.debugMarkerIndex]);
+                const uint16_t g = intern_group(label);
                 g_frameMarker = g;
                 if (g != g_openGroup) {
                     gpu_mark(GpuWork::Efb);
                     g_openGroup = g;
                 }
             }
-#else
-            (void)frame;
-#endif
             break;
         }
     }
@@ -1139,11 +1148,13 @@ bool fixed_draw(const char* module, const char* vsEntry, const char* fsEntry, co
 }
 
 // aleks2 (V1): COS_DK_CACHED_UPLOAD=1 (perf-lab dk_cached_upload) makes the staging slots CPU-cached, cleaned up
-// to each op's high-water mark before the op's commands (clean_staging). Off by default: the console A/B tour decides.
+// to each op's high-water mark before the op's commands (clean_staging). On by default since 720p60 step 5 (step 4
+// A/B at 1785/460/1600: Hyrule 53.35 -> 55.59 FPS with fifo_fast=all, no visual defect); COS_DK_CACHED_UPLOAD=0
+// (perf-lab dk_cached_upload = 0) goes back to uncached slots and also disables AURORA_FIFO_FAST_UNIFORM_IN_PLACE.
 // Idea from ChanseyIsTheBest/renut_nx (c319b29, docs/deko3d-renderer.md and render-thread-proposals), used with his permission (2026-10-19).
 bool cached_upload() {
     static const bool on = [] {
-        const bool v = swdk::env_flag("COS_DK_CACHED_UPLOAD", false);
+        const bool v = swdk::env_flag("COS_DK_CACHED_UPLOAD", true);
         dklog("encoder: staging slots %s (COS_DK_CACHED_UPLOAD)", v ? "CPU-cached, cleaned per op" : "CPU-uncached");
         return v;
     }();
@@ -1170,6 +1181,8 @@ StagingMemory staging_create(size_t slot, uint64_t size) {
     snprintf(what, sizeof what, "Aurora staging slot %zu (vertices, uniforms, indices, storage, uploads)", slot);
     g_staging[slot].block = cached_upload() ? swdk::block_create_cached(uint32_t(size), what)
                                             : swdk::block_create(uint32_t(size), what);
+    // 720p60 step 5: in-place uniforms only pay off over cached staging (step 4 A/B).
+    if (cached_upload()) gx::set_fifo_fast_allowed(AURORA_FIFO_FAST_ALL);
     return {g_staging[slot].block.cpu, g_staging[slot].block.gpu};
 }
 
@@ -1284,6 +1297,23 @@ OverflowUpload overflow_upload(const uint8_t* data, uint32_t bytesPerRow, uint32
 }
 
 }  // namespace aurora::gfx::dk
+
+// 720p60 step 7: the same totals through tuning.h, with the frames they cover.
+extern "C" size_t aurora_gfx_gpu_groups(AuroraGpuGroup* out, size_t max, uint64_t* frames) {
+    using namespace aurora::gfx::dk;
+    static_assert(sizeof(AuroraGpuGroup) == sizeof(AuroraSwitchGpuGroup));
+    std::lock_guard<std::mutex> lock(g_groupMutex);
+    if (frames != nullptr) *frames = g_groupFrames;
+    const size_t n = out != nullptr ? std::min(max, g_groups.size()) : 0;
+    for (size_t i = 0; i < n; i++) {
+        static_assert(sizeof(out[i].name) == sizeof(g_groups[i].name));
+        memcpy(out[i].name, g_groups[i].name, sizeof(out[i].name));
+        out[i].ns = g_groups[i].ns;
+        out[i].segments = g_groups[i].segments;
+        out[i].draws = g_groups[i].draws;
+    }
+    return n;
+}
 
 extern "C" size_t aurora_switch_dk_gpu_groups(AuroraSwitchGpuGroup* out, size_t max) {
     using namespace aurora::gfx::dk;

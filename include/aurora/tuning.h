@@ -72,6 +72,10 @@ typedef struct {
   AuroraFifoDrainStats drains;                                  /* all sites */
   AuroraFifoDrainStats drain_sites[AURORA_FIFO_DRAIN_SITE_COUNT]; /* by site */
   uint32_t processing_mode; /* 0 = at drain, 1 = inline at publish, 2 = worker thread */
+  /* aleks2 (720p60 step 2): jobs the worker ran at a point of the stream (end_frame_mode async: the gfx end of a frame
+   * and the begin of the next) and the time in them, waits for a frame slot / staging buffer included. */
+  uint64_t jobs;
+  uint64_t job_ns;
 } AuroraFifoStats;
 void aurora_gx_fifo_stats(AuroraFifoStats* out);
 /* aleks2 (v1.1-perf-lab): the FIFO worker thread's kernel handle on the Switch (for the game's sampling profiler);
@@ -128,6 +132,11 @@ typedef struct {
   uint64_t staging_wait_ns;
   uint64_t render_items;
   uint64_t render_work_ns;
+  /* aleks2 (720p60 step 2): the part of frame_slot_wait_ns / staging_wait_ns spent on the FIFO worker (frames begun
+   * there, end_frame_mode async), which does not hold up the game thread, and how many frames began there. */
+  uint64_t frame_slot_wait_ns_worker;
+  uint64_t staging_wait_ns_worker;
+  uint64_t async_frames;
 } AuroraFrameWaitStats;
 void aurora_gfx_frame_wait_stats(AuroraFrameWaitStats* out);
 
@@ -167,6 +176,20 @@ typedef struct {
 void aurora_gpu_timing_set_enabled(bool enabled);
 void aurora_gpu_timing_stats(AuroraGpuTimingStats* out);
 
+/* aleks2 (720p60 step 7): GPU time by group, deko3d only (lib/deko/dk_encode.cpp). While the GPU timestamps are on
+ * (aurora_gpu_timing_set_enabled), every segment of a frame between two timestamps is added to a group: the last GX
+ * debug marker before it (GXInsertDebugMarker), or before the frame's first marker the render pass's label;
+ * copies, conversions, the present and ImGui have their own groups. Running totals since launch, ids stable
+ * (a group's index never changes; at most 512, then group 0). Writes up to max groups and returns how many;
+ * *frames (may be NULL) is the number of frames whose timestamps were added. Other renderers: 0 groups, 0 frames. */
+typedef struct {
+  char name[64];
+  uint64_t ns;       /* GPU time, real ns */
+  uint64_t segments; /* segments added */
+  uint64_t draws;    /* draws in them */
+} AuroraGpuGroup;
+size_t aurora_gfx_gpu_groups(AuroraGpuGroup* out, size_t max, uint64_t* frames);
+
 /* V1-c1: render-target sets kept per internal resolution, so that going back to a size
  * already visited reuses its textures instead of allocating a new set (dynamic resolution).
  * 0 = previous behaviour (a new set on every change, the old one dropped); at most 6. Main
@@ -193,8 +216,11 @@ void aurora_render_target_stats(AuroraRenderTargetStats* out);
 void aurora_get_adapter_info(char* backend, size_t backend_size, char* device, size_t device_size, char* driver,
                              size_t driver_size);
 
-/* aleks2 (FIFO-opt): fast paths of the GX FIFO translation, one bit each, all off by
- * default. Each one draws exactly what the original path draws (host tests compare
+/* aleks2 (FIFO-opt): fast paths of the GX FIFO translation, one bit each. 720p60 step 5:
+ * all on by default, except that UNIFORM_IN_PLACE stays off until the renderer reports
+ * CPU-cached staging slots (deko3d, COS_DK_CACHED_UPLOAD, on by default): over uncached
+ * staging it costs more than it saves. aurora_gx_get_fifo_fast returns the mask in
+ * effect. Each one draws exactly what the original path draws (host tests compare
  * them); they only remove work from the FIFO thread.
  * BIND_MEMO        = texture bind groups remembered for the frame by each sampled
  *                    slot's view and sampler: a texture set seen earlier in the frame
@@ -224,6 +250,35 @@ void aurora_gx_set_fifo_fast(uint32_t mask);
 /* aleks2 (v1.1-perf-lab-3): fifo_quiet -- the FIFO worker and a draining game thread are woken only when they sleep
  * (libstdc++'s atomic notify is a mutex and a kernel broadcast on newlib, waiter or not). Can change at any time. */
 void aurora_gx_set_fifo_quiet(bool on);
+/* aleks2 (720p60 steps 1-2): how aurora_end_frame hands the frame's command stream to the FIFO worker
+ * (docs/investigaciones/720p60-async-end-frame.md).
+ * 0 = sync: one stream buffer, waited for and reset at the end of the frame.
+ * 1 = double: the end of frame retires the buffer to the worker and switches the game thread to a second one before
+ *     waiting; the wait is unchanged.
+ * 2 = async: the gfx begin and end of a frame run on the FIFO worker, in stream order; aurora_end_frame waits only
+ *     until the worker has begun that frame (one frame of slack) and returns while the worker finishes it. deko3d
+ *     only; a frame with an RmlUi document showing ends synchronously. Default since 720p60 step 6 (other
+ *     renderers take the sync path).
+ * Other values mean 0. Can change at any time; read once per frame. */
+void aurora_gx_set_end_frame_mode(uint32_t mode);
+uint32_t aurora_gx_get_end_frame_mode(void);
+/* aleks2 (720p60 step 10): the slack of the next async hand-over (end_frame_mode 2). 1 (the default) = aurora_end_frame
+ * waits until the worker has begun this frame, so is done with the previous one; 2 = it waits only until the worker
+ * has begun the previous frame, so the game thread may run up to two frames ahead of the worker. The caller sets it
+ * per frame (Dusklight: 2 at the end of a frame that exists only because of interpolation, the next frame being one
+ * with a simulation tick, whose GXDrawDone waits for everything). Other values: 2 and above mean 2, 0 means 1. */
+void aurora_gx_set_frame_slack(uint32_t frames);
+uint32_t aurora_gx_get_frame_slack(void);
+
+// aleks2 (720p60 step 12): the RmlUi layer may be reused for this frame. With an RmlUi document showing, a frame ends
+// synchronously: RmlUi records on the game thread, after the FIFO worker has finished the frame. When the game says
+// the only document showing has not changed since its last recording (a passive overlay: the FPS counter between
+// two label refreshes), the frame ends asynchronously and presents the layer recorded last, as it is. Only one
+// document visible, the layer an overlay (no backdrop), the same size. Applies to the next aurora_end_frame, then
+// resets: the game says so every frame. Game thread.
+void aurora_rmlui_set_layer_reusable(bool reusable);
+// Frames that ended asynchronously over a reused RmlUi layer, since start-up.
+uint64_t aurora_rmlui_reused_frames(void);
 /* aleks2 (V1-rc8): texture-replacement cache budget in MB (0 = platform default: 640 on Switch, 4096 elsewhere). */
 void aurora_gx_set_texrep_budget_mb(uint32_t mb);
 uint32_t aurora_gx_get_texrep_budget_mb(void);
