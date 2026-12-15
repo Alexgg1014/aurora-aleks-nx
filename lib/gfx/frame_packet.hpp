@@ -63,6 +63,10 @@ struct Command {
     DrawCommand draw;
     CustomDrawCommand customDraw;
     size_t debugMarkerIndex;
+    // aleks2 (720p60 step 7c): deko3d without AURORA_GFX_DEBUG_GROUPS -- the marker's label, interned for the
+    // process (recording.cpp, intern_marker_label), so that the render worker can read it while the frame is still
+    // being recorded: it encodes sealed passes before the frame ends, when FramePacket::debugMarkers can reallocate.
+    const char* debugMarkerLabel;
   } data;
 };
 

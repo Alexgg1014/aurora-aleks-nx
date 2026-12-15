@@ -40,7 +40,9 @@ std::optional<RegisteredEncoderTaskType> find_runtime_encoder_task_type(EncoderT
 namespace aurora::gfx {
 void initialize();
 void shutdown();
-bool begin_frame();
+// aleks2 (720p60 step 2): onWorker = called by a FIFO stream job (end_frame_mode async); its frame-slot and staging
+// waits are then also counted apart (AuroraFrameWaitStats *_worker), as they no longer hold up the game thread.
+bool begin_frame(bool onWorker = false);
 void end_frame(EndFrameCallback callback);
 uint32_t current_frame() noexcept;
 void after_submit() noexcept;

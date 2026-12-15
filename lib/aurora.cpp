@@ -1,7 +1,10 @@
 #include <aurora/aurora.h>
 #include <aurora/time.hpp>
+#include <aurora/tuning.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <utility>
 
 #ifdef AURORA_ENABLE_GX
 #include "aux_window.hpp"
@@ -251,6 +254,42 @@ const AuroraEvent* update() noexcept {
   return window::poll_events();
 }
 
+// aleks2 (720p60 step 2): end_frame_mode async (docs/investigaciones/720p60-async-end-frame.md). The number of the
+// stream job that begins the current frame on the FIFO worker; 0 when the frame began on the game thread. Game thread.
+uint64_t g_asyncBeginJob = 0;
+
+gfx::EndFrameCallback make_present_callback(wgpu::BindGroup rmlBindGroup, bool rmlOverlay, webgpu::Viewport viewport,
+                                            int64_t latencyInputNs, imgui::DrawData imguiDrawData);
+
+// aleks2 (720p60 step 12): aurora_rmlui_set_layer_reusable, for the next end_frame (game thread).
+bool g_rmlLayerReusable = false;
+std::atomic<uint64_t> g_rmlReusedFrames{0};
+
+// Whether this frame's end can run on the FIFO worker: RmlUi records on the game thread. With a document showing,
+// only when the game said its layer can be reused as recorded last (step 12); `rmlLayer` is then that layer.
+bool can_end_frame_async(const webgpu::Viewport& viewport, wgpu::BindGroup& rmlLayer, bool& rmlOverlay) noexcept {
+  const bool reusable = std::exchange(g_rmlLayerReusable, false);
+#if AURORA_ENABLE_RMLUI
+  if (!rmlui::is_showing()) {
+    return true;
+  }
+  rmlui::RecordedFrame last;
+  if (!reusable || !rmlui::reusable_layer(viewport, last)) {
+    return false;
+  }
+  rmlLayer = std::move(last.bindGroup);
+  rmlOverlay = last.overlay;
+  g_rmlReusedFrames.fetch_add(1, std::memory_order_relaxed);
+  return true;
+#else
+  (void)reusable;
+  (void)viewport;
+  (void)rmlLayer;
+  (void)rmlOverlay;
+  return true;
+#endif
+}
+
 bool begin_frame() noexcept {
   ZoneScoped;
 #ifdef AURORA_ENABLE_GX
@@ -275,6 +314,20 @@ bool begin_frame() noexcept {
   }
 
   imgui::new_frame(window::get_window_size());
+#if defined(AURORA_GFX_DEKO3D)
+  // 720p60 step 2: the gfx begin runs on the FIFO worker, after the previous frame's end (stream order). Only with
+  // deko3d, whose begin cannot fail (its staging buffers are always mapped), so the game thread can go on at once.
+  if (gx::fifo::async_frames_enabled() && gfx::dk::active()) {
+    g_asyncBeginJob = gx::fifo::queue_begin_job([] {
+      const bool begun = gfx::begin_frame(true);
+      AURORA_ASSERT(begun, "aurora: the deko3d frame could not begin on the FIFO worker");
+    });
+    gx::fifo::begin_frame();
+    return true;
+  }
+#endif
+  g_asyncBeginJob = 0;
+  gx::fifo::wait_for_jobs();  // 720p60 step 2: a frame handed over before ends before this one begins here
   if (!gfx::begin_frame()) {
     return false;
   }
@@ -286,6 +339,30 @@ bool begin_frame() noexcept {
 void end_frame() noexcept {
   ZoneScoped;
 #ifdef AURORA_ENABLE_GX
+  // 720p60 step 2: an async frame is handed to the FIFO worker, which ends it after its last command (what the
+  // synchronous path below does after its drain, in the same order) while the game thread goes on.
+  const uint64_t beginJob = std::exchange(g_asyncBeginJob, 0);
+  wgpu::BindGroup asyncRmlLayer;
+  bool asyncRmlOverlay = false;
+  const auto& asyncPresentSource = webgpu::present_source();
+  const auto asyncViewport = webgpu::calculate_present_viewport(webgpu::g_graphicsConfig.surfaceConfiguration.width,
+                                                                webgpu::g_graphicsConfig.surfaceConfiguration.height,
+                                                                asyncPresentSource.size.width,
+                                                                asyncPresentSource.size.height);
+  if (beginJob != 0 && can_end_frame_async(asyncViewport, asyncRmlLayer, asyncRmlOverlay)) {
+    auto imguiDrawData = imgui::freeze();
+    const int64_t latencyInputNs = gfx::latency_take_input();
+    gx::fifo::hand_over_frame(
+        beginJob, [callback = make_present_callback(std::move(asyncRmlLayer), asyncRmlOverlay, asyncViewport,
+                                                    latencyInputNs, std::move(imguiDrawData))] {
+          gx::fifo::end_frame_on_worker();
+          gx::texture::end_frame();
+          gfx::finish();
+          gfx::end_frame(callback);
+        });
+    return;
+  }
+  // (an async begin with an RmlUi document showing ends here: the drain waits for its begin job first)
   gx::fifo::drain(gx::fifo::DrainSite::EndFrame);
   gx::fifo::end_frame();
   gx::texture::end_frame();
@@ -309,9 +386,19 @@ void end_frame() noexcept {
 
   // aleks2 (V1): the input -> present probe: this frame's first controller read
   const int64_t latencyInputNs = gfx::latency_take_input();
-  gfx::end_frame([rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport, latencyInputNs,
-                  imguiDrawData = std::move(imguiDrawData)](
-                     wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> afterSubmitCallbacks) {
+  gfx::end_frame(make_present_callback(std::move(rmlBindGroup), rmlOverlay, viewport, latencyInputNs,
+                                       std::move(imguiDrawData)));
+#endif
+}
+
+#ifdef AURORA_ENABLE_GX
+// 720p60 step 2: the present, as a callback for gfx::end_frame (render worker); out of end_frame so the async path
+// above can hand it to the FIFO worker. Unchanged otherwise.
+gfx::EndFrameCallback make_present_callback(wgpu::BindGroup rmlBindGroup, bool rmlOverlay, webgpu::Viewport viewport,
+                                            int64_t latencyInputNs, imgui::DrawData imguiDrawData) {
+  return [rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport, latencyInputNs,
+          imguiDrawData = std::move(imguiDrawData)](
+             wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> afterSubmitCallbacks) {
 #if defined(AURORA_GFX_DEKO3D)
     if (gfx::dk::active()) {
       // aleks2 (deko3d P1): the frame was recorded into deko3d as its passes were sealed (lib/deko);
@@ -540,10 +627,9 @@ void end_frame() noexcept {
     TracyPlot("aurora: lastIndexSize", static_cast<int64_t>(stats.lastIndexSize));
     TracyPlot("aurora: lastStorageSize", static_cast<int64_t>(stats.lastStorageSize));
     TracyPlot("aurora: lastTextureUploadSize", static_cast<int64_t>(stats.lastTextureUploadSize));
-  });
-
-#endif
+  };
 }
+#endif
 } // namespace
 } // namespace aurora
 
@@ -555,6 +641,9 @@ void aurora_shutdown() { aurora::shutdown(); }
 const AuroraEvent* aurora_update() { return aurora::update(); }
 bool aurora_begin_frame() { return aurora::begin_frame(); }
 void aurora_end_frame() { aurora::end_frame(); }
+// aleks2 (720p60 step 12): tuning.h
+void aurora_rmlui_set_layer_reusable(bool reusable) { aurora::g_rmlLayerReusable = reusable; }
+uint64_t aurora_rmlui_reused_frames(void) { return aurora::g_rmlReusedFrames.load(std::memory_order_relaxed); }
 AuroraBackend aurora_get_backend() { return aurora::g_config.desiredBackend; }
 const AuroraBackend* aurora_get_available_backends(size_t* count) {
 #if defined(AURORA_GFX_DEKO3D)

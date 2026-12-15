@@ -4,6 +4,7 @@
 #include "fifo_stats.hpp"
 
 #include <cstring>
+#include <functional>
 
 namespace aurora::gx::fifo {
 
@@ -108,6 +109,27 @@ bool in_display_list();
 // Ensure all buffered commands have been processed. `site` only says which caller
 // the wait is counted under (H35 telemetry; a caller tag takes precedence).
 void drain(DrainSite site = DrainSite::Other);
+
+// aleks2 (720p60 step 2): jobs the FIFO worker runs at a point of the command stream
+// (docs/investigaciones/720p60-async-end-frame.md). A job queued now runs after every command written so far and
+// before any command written after it, on the worker thread, in queue order. drain() also waits for every queued job,
+// so a caller that drained may touch the worker's state (the gfx recorder) as before. Game thread only.
+using StreamJob = std::function<void()>;
+// end_frame_mode 2 (async) and the FIFO runs on its worker thread: the caller may hand frames to the worker.
+bool async_frames_enabled() noexcept;
+// Queues `job` at the current end of the stream. Returns its sequence number (1, 2, ...).
+uint64_t queue_job(StreamJob job);
+// Queues a frame's begin job where the last frame ended, so before the commands the game wrote since (step 2b).
+uint64_t queue_begin_job(StreamJob job);
+// The end of an async frame: waits until the worker has begun the frame (its begin job ran) and is done with the
+// previous frame's commands -- one frame of slack --, hands the frame's commands to the worker in a retired buffer,
+// queues `endJob` after them and ends the frame on the game thread (no publish until the next begin). The wait is
+// counted as the EndFrame drain. `beginJob` is the sequence number queue_job returned for this frame's begin.
+void hand_over_frame(uint64_t beginJob, StreamJob endJob);
+// Waits for every queued job (and the commands before them); for a synchronous frame after an async one.
+void wait_for_jobs();
+// The worker's part of end_frame(): the command processor's draw cache.
+void end_frame_on_worker() noexcept;
 
 
 

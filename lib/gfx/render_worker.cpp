@@ -123,29 +123,66 @@ BoundedQueue::BoundedQueue(size_t capacity) : m_capacity(capacity) {}
 
 bool BoundedQueue::push(QueueItem item) {
   ZoneScoped;
-  std::unique_lock lock{m_mutex};
-  m_notFull.wait(lock, [&] { return m_closed || m_items.size() < m_capacity; });
-  if (m_closed) {
-    return false;
+  {
+    std::unique_lock lock{m_mutex};
+    if (!m_closed && m_items.size() >= m_capacity) {
+      ++m_fullWaiters;
+      m_notFull.wait(lock, [&] { return m_closed || m_items.size() < m_capacity; });
+      --m_fullWaiters;
+    }
+    if (m_closed) {
+      return false;
+    }
+    m_items.emplace_back(std::move(item));
   }
-  m_items.emplace_back(std::move(item));
-  lock.unlock();
-  m_notEmpty.notify_one();
+  m_seq.fetch_add(1, std::memory_order_seq_cst);
+  wake_consumer();
   return true;
 }
 
-std::optional<QueueItem> BoundedQueue::pop_for(std::chrono::milliseconds timeout, bool& closed) {
-  std::unique_lock lock{m_mutex};
-  m_notEmpty.wait_for(lock, timeout, [&] { return m_closed || !m_items.empty(); });
-  closed = m_closed && m_items.empty();
-  if (m_items.empty()) {
-    return std::nullopt;
+// Called after m_seq moved. Pairs with pop_for: the consumer stores m_sleeping then loads m_seq, the producer adds to
+// m_seq then exchanges m_sleeping (all seq_cst), so either the consumer sees the new m_seq and does not sleep, or the
+// producer sees it asleep. Taking m_wakeMutex before notifying means the consumer is already waiting on m_wake (it
+// holds m_wakeMutex from storing m_sleeping until the wait releases it).
+void BoundedQueue::wake_consumer() {
+  if (!m_sleeping.exchange(false, std::memory_order_seq_cst)) {
+    return;
   }
-  auto item = std::move(m_items.front());
-  m_items.pop_front();
-  lock.unlock();
-  m_notFull.notify_one();
-  return item;
+  { std::lock_guard lock{m_wakeMutex}; }
+  m_wake.notify_one();
+}
+
+std::optional<QueueItem> BoundedQueue::pop_for(std::chrono::milliseconds timeout, bool& closed) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (true) {
+    const uint64_t seen = m_seq.load(std::memory_order_seq_cst);
+    {
+      std::unique_lock lock{m_mutex};
+      closed = m_closed && m_items.empty();
+      if (!m_items.empty()) {
+        auto item = std::move(m_items.front());
+        m_items.pop_front();
+        const bool producerWaiting = m_fullWaiters != 0;
+        lock.unlock();
+        if (producerWaiting) {
+          m_notFull.notify_one();
+        }
+        return item;
+      }
+      if (m_closed) {
+        return std::nullopt;
+      }
+    }
+    std::unique_lock wakeLock{m_wakeMutex};
+    m_sleeping.store(true, std::memory_order_seq_cst);
+    if (m_seq.load(std::memory_order_seq_cst) == seen) {
+      m_wake.wait_until(wakeLock, deadline, [&] { return m_seq.load(std::memory_order_seq_cst) != seen; });
+    }
+    m_sleeping.store(false, std::memory_order_relaxed);
+    if (m_seq.load(std::memory_order_seq_cst) == seen) {
+      return std::nullopt; // timed out with nothing pushed
+    }
+  }
 }
 
 void BoundedQueue::close() {
@@ -153,8 +190,9 @@ void BoundedQueue::close() {
     std::lock_guard lock{m_mutex};
     m_closed = true;
   }
-  m_notEmpty.notify_all();
   m_notFull.notify_all();
+  m_seq.fetch_add(1, std::memory_order_seq_cst);
+  wake_consumer();
 }
 
 void BoundedQueue::reset() {
