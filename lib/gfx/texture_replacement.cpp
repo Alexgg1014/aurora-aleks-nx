@@ -98,6 +98,7 @@ struct SelectedCache {
   uint64_t bytes = 0;
   std::list<ReplacementKey>::iterator lruIt;
   Tier tier = Tier::Full;
+  uint64_t usedEpoch = 0; // aleks2 (1.2.1, issue 21): s_touchEpoch when the GX texture cache last saw it drawn
 };
 
 struct EntryLoadSnapshot {
@@ -167,6 +168,18 @@ std::atomic<bool> s_usageOn{false};
 absl::flat_hash_map<uint64_t, UsageRow> s_usageRows;  // by registration id
 uint64_t s_usagePeakBytes = 0;
 uint64_t s_usageEvictions = 0;
+// aleks2 (1.2.1, issue 21): a texture the game keeps drawing is served from the GX object cache
+// (gx/texture.cpp) without asking this file again, so its LRU place never moved: once the budget filled,
+// the oldest entry was often on screen. It was evicted, the original came back, the replacement was loaded
+// again and pushed out another visible one: replacement/original flicker and constant reloading until
+// memory ran out (docked, big packs). The GX cache now reports what it drew (touch_used); and an entry seen
+// in the last kInUseEpochs reports is not evicted until the cache passes the budget by a quarter.
+std::unordered_map<uint64_t, ReplacementKey> s_cacheKeyById;
+uint64_t s_touchEpoch = 1;
+constexpr uint64_t kInUseEpochs = 2;
+uint64_t s_inUseHeld = 0;      // evictions put off because the entry was in use (since start)
+uint64_t s_inUseForced = 0;    // in-use entries evicted anyway, over the hard cap (since start)
+bool s_inUseLogged = false;
 uint64_t s_totalEvictions = 0;
 
 std::mutex s_jobMutex;
@@ -1100,6 +1113,9 @@ void erase_cache_locked(const ReplacementKey& key) noexcept {
   }
   s_replacementCacheBytes -= std::min(s_replacementCacheBytes, it->second.bytes);
   s_replacementLru.erase(it->second.lruIt);
+  if (const auto byId = s_cacheKeyById.find(it->second.id); byId != s_cacheKeyById.end() && byId->second == key) {
+    s_cacheKeyById.erase(byId);
+  }
   s_cacheByKey.erase(it);
 }
 
@@ -1111,11 +1127,26 @@ void touch_cached_replacement(decltype(s_cacheByKey)::iterator it) noexcept {
 }
 
 void evict_replacement_cache_if_needed() noexcept {
-  while (s_replacementCacheBytes > s_cacheBudgetBytes.load(std::memory_order_relaxed) &&
-         !s_replacementLru.empty()) {
+  const uint64_t budget = s_cacheBudgetBytes.load(std::memory_order_relaxed);
+  const uint64_t hardCap = budget + budget / 4;
+  while (s_replacementCacheBytes > budget && !s_replacementLru.empty()) {
     const auto key = s_replacementLru.back();
     const auto cache = s_cacheByKey.find(key);
     const uint64_t id = cache == s_cacheByKey.end() ? 0 : cache->second.id;
+    if (cache != s_cacheByKey.end() && cache->second.usedEpoch + kInUseEpochs >= s_touchEpoch) {
+      // The least recently used entry is still on screen, so everything before it is too.
+      if (s_replacementCacheBytes <= hardCap) {
+        ++s_inUseHeld;
+        if (!s_inUseLogged) {
+          s_inUseLogged = true;
+          Log.warn("texture_replacement: what is on screen needs more than the {} MB cache budget; going up to {} MB "
+                   "instead of swapping visible replacements out (texrep_budget_mb raises the budget)",
+                   budget >> 20, hardCap >> 20);
+        }
+        break;
+      }
+      ++s_inUseForced;
+    }
     erase_cache_locked(key);
     ++s_totalEvictions;  // aleks2 (V1-rc12)
     ++s_usageEvictions;
@@ -1143,7 +1174,9 @@ void cache_replacement_locked(const ReplacementKey& key, uint64_t id, gfx::Textu
                                 .bytes = replacementBytes,
                                 .lruIt = s_replacementLru.begin(),
                                 .tier = tier,
+                                .usedEpoch = s_touchEpoch,
                             });
+  s_cacheKeyById[id] = key;
   s_replacementCacheBytes += replacementBytes;
   evict_replacement_cache_if_needed();
   s_usagePeakBytes = std::max(s_usagePeakBytes, s_replacementCacheBytes);  // aleks2 (V1-rc12): after eviction
@@ -1237,6 +1270,7 @@ find_replacement_for_key_locked(const ReplacementKey& key) noexcept {
 
   if (const auto cache = s_cacheByKey.find(key); cache != s_cacheByKey.end() && cache->second.id == entry->id) {
     touch_cached_replacement(cache);
+    cache->second.usedEpoch = s_touchEpoch;
     if (cache->second.tier == Tier::Thumbnail && !s_failedIds.contains(entry->id)) {
       queue_full_load(snapshot_entry(key, *entry));
     }
@@ -1428,6 +1462,7 @@ void clear_replacement_runtime_state_locked(std::vector<std::shared_ptr<VirtualR
   s_failedIds.clear();
   s_reportedMisses.clear();
   s_replacementLru.clear();
+  s_cacheKeyById.clear();
   s_replacementCacheBytes = 0;
   s_sourceEntryCount = 0;
 }
@@ -1788,6 +1823,28 @@ using namespace aurora::texture;
 void shutdown() noexcept {
   clear_replacements();
   stop_worker_pool();
+}
+
+void touch_used(const std::vector<uint64_t>& ids) noexcept {
+  std::lock_guard lock{s_registryMutex};
+  ++s_touchEpoch;
+  for (const uint64_t id : ids) {
+    const auto byId = s_cacheKeyById.find(id);
+    if (byId == s_cacheKeyById.end()) {
+      continue;
+    }
+    const auto cache = s_cacheByKey.find(byId->second);
+    if (cache == s_cacheByKey.end() || cache->second.id != id) {
+      continue;
+    }
+    touch_cached_replacement(cache);
+    cache->second.usedEpoch = s_touchEpoch;
+  }
+}
+
+InUseStats in_use_stats() noexcept {
+  std::lock_guard lock{s_registryMutex};
+  return InUseStats{.held = s_inUseHeld, .forced = s_inUseForced, .cacheBytes = s_replacementCacheBytes};
 }
 
 StreamingStats process_streaming() noexcept {

@@ -2,6 +2,7 @@
 
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <stop_token>
 #include <string>
@@ -33,6 +34,12 @@ struct Options {
 
 // Applies thread options to the current thread
 void set_current(const Options& options) noexcept;
+
+// aleks2 (renut-lab): a placement chosen by the game after a thread started (perf-lab.ini, the fourth core). The
+// thread applies it itself, from its loop (repin_if_changed); mask 0 goes back to the default placement. Switch only;
+// elsewhere these do nothing.
+void set_placement_override(Affinity affinity, uint32_t start, uint32_t mask) noexcept;
+void repin_if_changed(Affinity affinity, uint32_t& seenGeneration) noexcept;
 
 #if defined(__SWITCH__)
 // A thread whose stack size is chosen by the caller. std::thread cannot ask for one,

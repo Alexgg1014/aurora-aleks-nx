@@ -1,3 +1,4 @@
+#include <atomic>
 #include "thread.hpp"
 
 #include <SDL3/SDL_thread.h>
@@ -259,7 +260,19 @@ struct CorePlacement {
   int32_t start;
 };
 
+// aleks2 (renut-lab): overrides per affinity, read by switch_placement; bumping the generation makes the threads
+// that watch it (repin_if_changed) apply the new placement.
+std::atomic<uint32_t> sOverrideMask[8]{};
+std::atomic<int32_t> sOverrideStart[8]{};
+std::atomic<uint32_t> sOverrideGeneration{0};
+
 std::optional<CorePlacement> switch_placement(Affinity affinity) noexcept {
+  const auto index = static_cast<size_t>(affinity);
+  if (index < 8) {
+    if (const uint32_t mask = sOverrideMask[index].load(std::memory_order_acquire); mask != 0) {
+      return CorePlacement{mask, sOverrideStart[index].load(std::memory_order_relaxed)};
+    }
+  }
   switch (affinity) {
   case Affinity::Logic:
     return CorePlacement{0b011, 0};
@@ -320,6 +333,38 @@ void set_thread_name(const std::string& name) noexcept {
 #endif
 }
 } // namespace
+
+void set_placement_override(Affinity affinity, uint32_t start, uint32_t mask) noexcept {
+#if defined(__SWITCH__)
+  const auto index = static_cast<size_t>(affinity);
+  if (index >= 8) {
+    return;
+  }
+  sOverrideStart[index].store(static_cast<int32_t>(start), std::memory_order_relaxed);
+  sOverrideMask[index].store(mask, std::memory_order_release);
+  sOverrideGeneration.fetch_add(1, std::memory_order_release);
+#else
+  (void)affinity;
+  (void)start;
+  (void)mask;
+#endif
+}
+
+void repin_if_changed(Affinity affinity, uint32_t& seenGeneration) noexcept {
+#if defined(__SWITCH__)
+  const uint32_t generation = sOverrideGeneration.load(std::memory_order_acquire);
+  if (generation == seenGeneration) {
+    return;
+  }
+  seenGeneration = generation;
+  if (const auto placement = switch_placement(affinity)) {
+    ::svcSetThreadCoreMask(::threadGetCurHandle(), placement->start, placement->allowed);
+  }
+#else
+  (void)affinity;
+  (void)seenGeneration;
+#endif
+}
 
 void set_current(const Options& options) noexcept {
   if (!options.name.empty()) {
@@ -387,3 +432,8 @@ void LargeStackThread::join() noexcept {
 #endif
 
 } // namespace aurora::thread
+
+// aleks2 (renut-lab): for the game (perf-lab.ini fifo_core): the FIFO worker's cores, applied by the worker itself.
+extern "C" void aurora_thread_set_fifo_placement(unsigned start, unsigned mask) {
+  aurora::thread::set_placement_override(aurora::thread::Affinity::Fifo, start, mask);
+}

@@ -140,6 +140,7 @@ struct Buf {
     std::atomic<int32_t> refs{1};
     WGPUBuffer handle = nullptr;
     swdk::Block block;
+    bool cached = false;  // renut.8: a MapRead buffer, CPU-cached (invalidated before the mod reads it)
     uint64_t size = 0, usage = 0;
     std::atomic<uint64_t> lastFrame{0};  // the newest frame whose commands use it
     // mapping (under g_mutex)
@@ -185,8 +186,20 @@ struct Dead {
 std::mutex g_deadMutex;
 std::vector<Dead> g_dead;
 
+// renut.8: blocks of released buffers the GPU is done with, kept for the next buffer of the same size and kind.
+// Twilit Essentials 3 creates and releases two 576 KiB buffers every ~2.5 s (its save preview's storage and
+// readback): each was a new deko3d memory block (kernel mapping, a 576 KiB clear of uncached memory, two log lines
+// on the card). Up to kPoolBytes are kept; the oldest go first.
+struct Pooled {
+    swdk::Block block;
+    bool cached = false;
+};
+constexpr uint64_t kPoolBytes = 8ull << 20;
+std::vector<Pooled> g_pool;  // under g_deadMutex
+uint64_t g_poolBytes = 0;
+uint64_t g_poolReused = 0, g_poolCreated = 0;
+
 void bury(Buf* b) {
-    swdk::block_free_deferred(b->block.block);
     std::lock_guard<std::mutex> lock(g_deadMutex);
     g_dead.push_back({g_encodedFrame.load(std::memory_order_relaxed) + swdk::kFrames + 1, b});
 }
@@ -196,10 +209,42 @@ void dig_up() {
     std::lock_guard<std::mutex> lock(g_deadMutex);
     auto it = std::remove_if(g_dead.begin(), g_dead.end(), [&](const Dead& d) {
         if (d.frame > done) return false;
+        if (d.buf->block) {
+            g_pool.push_back({d.buf->block, d.buf->cached});
+            g_poolBytes += d.buf->block.size;
+            while (g_poolBytes > kPoolBytes && !g_pool.empty()) {
+                g_poolBytes -= g_pool.front().block.size;
+                swdk::block_free_deferred(g_pool.front().block.block);
+                g_pool.erase(g_pool.begin());
+            }
+        }
         delete d.buf;
         return true;
     });
     g_dead.erase(it, g_dead.end());
+}
+
+// A pooled block of exactly `bytes` and this kind, or a new one.
+swdk::Block take_block(uint32_t bytes, bool cached) {
+    {
+        std::lock_guard<std::mutex> lock(g_deadMutex);
+        for (auto it = g_pool.rbegin(); it != g_pool.rend(); ++it) {
+            if (it->block.size == bytes && it->cached == cached) {
+                const swdk::Block b = it->block;
+                g_poolBytes -= b.size;
+                g_pool.erase(std::next(it).base());
+                if (++g_poolReused % 128 == 1) {
+                    dklog("mods' gfx: buffer pool reused %llu blocks, created %llu (%llu KiB kept)",
+                          (unsigned long long)g_poolReused, (unsigned long long)g_poolCreated,
+                          (unsigned long long)(g_poolBytes >> 10));
+                }
+                return b;
+            }
+        }
+        ++g_poolCreated;
+    }
+    return cached ? swdk::block_create_cached(bytes, "a mod's readback buffer")
+                  : swdk::block_create(bytes, "a mod's buffer");
 }
 
 void unref(Buf* b) {
@@ -805,6 +850,9 @@ void complete_maps() {
             if (need > done) continue;
             b->mapPending = false;
             b->mapped = true;
+            // renut.8: drop any line the CPU holds of it (clean ones only: the block was flushed after its clear
+            // and at every unmap), so the mod reads what the GPU wrote
+            if (b->cached) dkMemBlockFlushCpuCache(b->block.block, 0, b->block.size);
             ready.push_back(b->callback);
         }
     }
@@ -944,7 +992,21 @@ void dkw_BindGroupAddRef(WGPUBindGroup g) { group_addref(g); }
 void dkw_BindGroupRelease(WGPUBindGroup g) { group_release(g); }
 
 WGPUShaderModule dkw_DeviceCreateShaderModule(WGPUDevice device, const WGPUShaderModuleDescriptor* d) {
-    WGPUShaderModule m = wgpuDeviceCreateShaderModule(device, d);
+    // renut-lab (console 2026-12-15, Twilit 3.3.9 toggling an option): Dawn parses and validates the WGSL here, with
+    // Tint's resolver (AnalyzeUniformity recurses deep); a mod that creates the module from its draw callback ran it on
+    // the render worker and overflowed its stack (SP 35 KiB below it). As the translation below: a 1 MiB thread.
+    WGPUShaderModule m = nullptr;
+    bool ran = false;
+    {
+        aurora::thread::LargeStackThread parser;
+        if (parser.start(1u << 20, [&] {
+                m = wgpuDeviceCreateShaderModule(device, d);
+                ran = true;
+            })) {
+            parser.join();
+        }
+    }
+    if (!ran) m = wgpuDeviceCreateShaderModule(device, d);
     if (!m || !d || !aurora_dk_active()) return m;
     for (const WGPUChainedStruct* c = d->nextInChain; c; c = c->next) {
         if (c->sType != WGPUSType_ShaderSourceWGSL) continue;
@@ -970,7 +1032,14 @@ void dkw_ShaderModuleRelease(WGPUShaderModule m) {
 }
 
 WGPURenderPipeline dkw_DeviceCreateRenderPipeline(WGPUDevice device, const WGPURenderPipelineDescriptor* d) {
-    WGPURenderPipeline p = wgpuDeviceCreateRenderPipeline(device, d);
+    // renut-lab: Dawn runs Tint on the pipeline's shaders too; the same 1 MiB thread as dkw_DeviceCreateShaderModule.
+    WGPURenderPipeline p = nullptr;
+    {
+        bool ran = false;
+        aurora::thread::LargeStackThread worker;
+        if (worker.start(1u << 20, [&] { p = wgpuDeviceCreateRenderPipeline(device, d); ran = true; })) worker.join();
+        if (!ran) p = wgpuDeviceCreateRenderPipeline(device, d);
+    }
     if (!p || !d || !aurora_dk_active()) return p;
     ModPipe* pipe = build_render(*d);
     std::unique_lock<std::shared_mutex> lock(g_mutex);
@@ -978,7 +1047,13 @@ WGPURenderPipeline dkw_DeviceCreateRenderPipeline(WGPUDevice device, const WGPUR
     return p;
 }
 WGPUComputePipeline dkw_DeviceCreateComputePipeline(WGPUDevice device, const WGPUComputePipelineDescriptor* d) {
-    WGPUComputePipeline p = wgpuDeviceCreateComputePipeline(device, d);
+    WGPUComputePipeline p = nullptr;  // renut-lab: as the render pipeline above
+    {
+        bool ran = false;
+        aurora::thread::LargeStackThread worker;
+        if (worker.start(1u << 20, [&] { p = wgpuDeviceCreateComputePipeline(device, d); ran = true; })) worker.join();
+        if (!ran) p = wgpuDeviceCreateComputePipeline(device, d);
+    }
     if (!p || !d || !aurora_dk_active()) return p;
     ModPipe* pipe = build_compute(*d);
     std::unique_lock<std::shared_mutex> lock(g_mutex);
@@ -994,12 +1069,16 @@ WGPUBuffer dkw_DeviceCreateBuffer(WGPUDevice device, const WGPUBufferDescriptor*
     b->size = d->size;
     b->usage = d->usage;
     const uint64_t bytes = std::max<uint64_t>((d->size + 0xFFFu) & ~uint64_t(0xFFF), 0x1000);
-    if (bytes > 0xFFFFFFFFull || !(b->block = swdk::block_create(uint32_t(bytes), "a mod's buffer"))) {
+    // renut.8: a buffer the mod maps to read is CPU-cached, so its read of what the GPU wrote is not an uncached one
+    b->cached = (d->usage & WGPUBufferUsage_MapRead) != 0;
+    if (bytes > 0xFFFFFFFFull || !(b->block = take_block(uint32_t(bytes), b->cached))) {
         delete b;
         fail_once("a buffer the deko3d memory cannot hold");
         return h;
     }
     memset(b->block.cpu, 0, bytes);
+    // the zeros reach memory now, so no dirty line is written back over what the GPU writes later
+    if (b->cached) dkMemBlockFlushCpuCache(b->block.block, 0, uint32_t(bytes));
     b->mapped = b->dawnMapped = d->mappedAtCreation;
     std::unique_lock<std::shared_mutex> lock(g_mutex);
     g_buffers[h] = b;
@@ -1033,6 +1112,8 @@ void dkw_BufferUnmap(WGPUBuffer h) {
         std::unique_lock<std::shared_mutex> lock(g_mutex);
         b->mapped = false;
         dawn = std::exchange(b->dawnMapped, false);
+        // renut.8: whatever the mod wrote while it was mapped (mappedAtCreation) reaches memory before the GPU reads it
+        if (b->cached) dkMemBlockFlushCpuCache(b->block.block, 0, b->block.size);
     }
     if (dawn) wgpuBufferUnmap(h);  // (mappedAtCreation: Dawn's own buffer is mapped too)
 }

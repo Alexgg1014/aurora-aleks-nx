@@ -741,6 +741,18 @@ void end_frame() noexcept {
   s_stats.pendingLoads = streamingStats.pendingLoads;
   s_stats.publishes = streamingStats.publishes;
   s_stats.publishBytes = streamingStats.publishBytes;
+  // aleks2 (1.2.1, issue 21): tell the replacement cache which replacements were drawn, so its LRU follows the
+  // screen (an object-cache hit returns the replacement without asking it). Every 4th frame, with the sweep.
+  if ((s_frameCount & 3) == 0) {
+    static std::vector<uint64_t> s_usedReplacements;
+    s_usedReplacements.clear();
+    for (const auto& [texObjId, entry] : s_textureObjectCaches) {
+      if (entry.replacementId != 0 && entry.lastUsedFrame + 4 > s_frameCount) {
+        s_usedReplacements.push_back(entry.replacementId);
+      }
+    }
+    gfx::texture_replacement::touch_used(s_usedReplacements);
+  }
   ++s_frameCount;
   apply_pending_invalidations();
   if ((s_frameCount & 3) == 0) {

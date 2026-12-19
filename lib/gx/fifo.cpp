@@ -272,7 +272,9 @@ void worker_main(std::stop_token token) noexcept {
 #if defined(__SWITCH__)
   sWorkerHandle.store(threadGetCurHandle(), std::memory_order_release);
 #endif
+  uint32_t placementSeen = 0;  // aleks2 (renut-lab): thread::set_placement_override
   while (true) {
+    thread::repin_if_changed(thread::Affinity::Fifo, placementSeen);
     const uint32_t event = sWorkerWake.load(std::memory_order_acquire);
     const uint64_t processed = sProcessed.load(std::memory_order_relaxed);
     const uint64_t published = sPublished.load(std::memory_order_acquire);
