@@ -485,11 +485,39 @@ std::string format_source_key_for_log(const TextureSourceKey& key) {
   return fmt::format("{}x{} tex={} tlut={} fmt={}", key.width, key.height, textureHash, tlutHash, key.format);
 }
 
+// aleks2 (1.2.2, issue 22): a replacement above this is loaded without its largest levels. 96 MiB keeps a 4096x4096
+// RGBA8 texture with its mips whole and halves an 8192x4096 one, which took 171 MiB here and as much again for the
+// upload; the Switch's GPU allocations abort the game when they fail.
+#if defined(__SWITCH__)
+constexpr uint64_t kMaxReplacementBytes = 96ull << 20;
+#else
+constexpr uint64_t kMaxReplacementBytes = 0;
+#endif
+
+void log_dds_load(const std::string& name, const gfx::dds::LoadReport& report,
+                  const std::optional<gfx::ConvertedTexture>& texture) {
+  if (!texture.has_value()) {
+    if (report.outOfMemory) {
+      Log.warn("texture_replacement: not enough memory for {} ({} KiB); the original texture is drawn", name,
+               report.fullBytes >> 10);
+    }
+    return;
+  }
+  if (report.droppedMips != 0) {
+    Log.warn("texture_replacement: {} is {} KiB, {}; loaded at {}x{} ({} KiB)", name, report.fullBytes >> 10,
+             report.outOfMemory ? "more than the free memory" : "more than one texture may take", texture->width,
+             texture->height, texture->data.size() >> 10);
+  }
+}
+
 std::optional<gfx::ConvertedTexture> load_texture_file(const std::filesystem::path& path) {
   if (iequals_ascii(io::fs_path_to_string(path.extension()), ".png")) {
     return gfx::png::load_png_file(path);
   }
-  return gfx::dds::load_dds_file(path);
+  gfx::dds::LoadReport report;
+  auto texture = gfx::dds::load_dds_file(path, kMaxReplacementBytes, &report);
+  log_dds_load(io::fs_path_to_string(path), report, texture);
+  return texture;
 }
 
 bool remove_mipmaps(gfx::ConvertedTexture& texture) noexcept {
@@ -503,6 +531,9 @@ bool remove_mipmaps(gfx::ConvertedTexture& texture) noexcept {
   }
 
   ByteBuffer data{size};
+  if (data.data() == nullptr) {
+    return false;
+  }
   std::memcpy(data.data(), texture.data.data(), size);
   texture.mips = 1;
   texture.data = std::move(data);
@@ -647,7 +678,10 @@ struct VirtualTextureSource {
     if (dot != std::string_view::npos && iequals_ascii(path.substr(dot), ".png")) {
       return gfx::png::parse_png_bytes(data);
     }
-    return gfx::dds::parse_dds_bytes(data);
+    gfx::dds::LoadReport report;
+    auto texture = gfx::dds::parse_dds_bytes(data, kMaxReplacementBytes, &report);
+    log_dds_load(std::string{path}, report, texture);
+    return texture;
   }
   std::string name() const { return std::string{path}; }
   std::optional<gfx::ConvertedTexture> load_base() {
@@ -727,6 +761,11 @@ std::optional<gfx::ConvertedTexture> load_encoded_replacement(Source&& src) noex
 
   ByteBuffer blob{n};
   uint8_t* const dst = blob.data();
+  if (dst == nullptr) {
+    Log.warn("texture_replacement: not enough memory for {} and its mips ({} KiB); the original texture is drawn",
+             src.name(), n >> 10);
+    return std::nullopt;
+  }
   uint64_t o = 0;
   const auto append = [&](const ByteBuffer& d) noexcept -> bool {
     if (o + d.size() > n) {

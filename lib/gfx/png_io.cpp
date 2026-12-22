@@ -80,6 +80,10 @@ std::optional<ConvertedTexture> parse_png_bytes(ArrayRef<uint8_t> bytes) noexcep
   rowPointers.resize(height);
 
   imageData.append_zeroes(rowBytes * height);
+  if (imageData.data() == nullptr) {
+    Log.error("not enough memory for a {}x{} PNG", width, height);
+    return std::nullopt;
+  }
 
   for (i = 0; i < height; i++) {
     rowPointers[i] = imageData.data() + i * rowBytes;

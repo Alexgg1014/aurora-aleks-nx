@@ -4,8 +4,10 @@
 #include "texture.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <filesystem>
+#include <utility>
 
 namespace aurora::gfx::dds {
 struct ParsedDDSLayout {
@@ -318,6 +320,9 @@ std::optional<MipTail> slice_mip_tail(ArrayRef<uint8_t> bytes, const ParsedDDS& 
   }
 
   ByteBuffer data{layout->dataSize};
+  if (data.data() == nullptr) {
+    return std::nullopt;
+  }
   std::memcpy(data.data(), bytes.data() + layout->dataOffset, data.size());
   return MipTail{
       .texture =
@@ -332,43 +337,72 @@ std::optional<MipTail> slice_mip_tail(ArrayRef<uint8_t> bytes, const ParsedDDS& 
   };
 }
 
-std::optional<ConvertedTexture> parse_dds_bytes(ArrayRef<uint8_t> bytes) noexcept {
+// Reads the levels of a texture that fit in maxBytes and in memory; read(offset, dst, size) copies from the source.
+template <typename Read>
+std::optional<ConvertedTexture> read_levels(const ParsedDDS& dds, uint64_t sourceSize, uint64_t maxBytes,
+                                            LoadReport* report, Read&& read) noexcept {
+  const uint64_t fullSize = calc_texture_size(dds.format, dds.width, dds.height, dds.mips);
+  if (fullSize == 0 || fullSize > SIZE_MAX || dds.dataOffset > sourceSize || fullSize > sourceSize - dds.dataOffset) {
+    return std::nullopt;
+  }
+  LoadReport local;
+  LoadReport& out = report != nullptr ? *report : local;
+  out = {.fullBytes = fullSize};
+
+  for (uint32_t mip = 0; mip < dds.mips; ++mip) {
+    const uint32_t width = std::max(dds.width >> mip, 1u);
+    const uint32_t height = std::max(dds.height >> mip, 1u);
+    // A block format needs its largest level aligned to whole blocks.
+    if (mip != 0 && !is_block_aligned(dds.format, width, height)) {
+      break;
+    }
+    const uint64_t skipped = mip == 0 ? 0 : calc_texture_size(dds.format, dds.width, dds.height, mip);
+    const uint64_t size = fullSize - skipped;
+    const uint32_t nextWidth = std::max(width >> 1, 1u);
+    const uint32_t nextHeight = std::max(height >> 1, 1u);
+    if (maxBytes != 0 && size > maxBytes && mip + 1 < dds.mips &&
+        is_block_aligned(dds.format, nextWidth, nextHeight)) {
+      continue;
+    }
+    ByteBuffer data{static_cast<size_t>(size)};
+    if (data.data() == nullptr) {
+      out.outOfMemory = true;
+      continue;
+    }
+    if (!read(dds.dataOffset + skipped, data.data(), data.size())) {
+      return std::nullopt;
+    }
+    out.droppedMips = mip;
+    return ConvertedTexture{
+        .format = dds.format,
+        .width = width,
+        .height = height,
+        .mips = dds.mips - mip,
+        .data = std::move(data),
+    };
+  }
+  return std::nullopt;
+}
+
+std::optional<ConvertedTexture> parse_dds_bytes(ArrayRef<uint8_t> bytes, uint64_t maxBytes,
+                                                LoadReport* report) noexcept {
   const auto dds = parse_dds_header(bytes);
   if (!dds.has_value()) {
     return std::nullopt;
   }
-
-  const auto expectedSize = calc_texture_size(dds->format, dds->width, dds->height, dds->mips);
-  if (expectedSize == 0 || expectedSize > SIZE_MAX || dds->dataOffset > bytes.size() ||
-      static_cast<size_t>(expectedSize) > bytes.size() - dds->dataOffset) {
-    return std::nullopt;
-  }
-
-  ByteBuffer data{static_cast<size_t>(expectedSize)};
-  std::memcpy(data.data(), bytes.data() + dds->dataOffset, data.size());
-  return ConvertedTexture{
-      .format = dds->format,
-      .width = dds->width,
-      .height = dds->height,
-      .mips = dds->mips,
-      .data = std::move(data),
-  };
+  return read_levels(*dds, bytes.size(), maxBytes, report, [&](uint64_t offset, void* dst, size_t size) {
+    std::memcpy(dst, bytes.data() + offset, size);
+    return true;
+  });
 }
 
-std::optional<ConvertedTexture> load_dds_file(const std::filesystem::path& path) noexcept {
-  const auto bytes = io::read_file(path);
-  if (!bytes.has_value()) {
-    return std::nullopt;
-  }
-  return parse_dds_bytes(*bytes);
-}
+struct OpenedDDS {
+  decltype(io::open_file(std::declval<const std::filesystem::path&>(), "rb")) file;
+  uint64_t size = 0;
+  ParsedDDS dds;
+};
 
-std::optional<MipTail> parse_dds_mip_tail(ArrayRef<uint8_t> bytes, uint32_t maxDimension) noexcept {
-  const auto dds = parse_dds_header(bytes);
-  return dds.has_value() ? slice_mip_tail(bytes, *dds, maxDimension) : std::nullopt;
-}
-
-std::optional<MipTail> load_dds_mip_tail(const std::filesystem::path& path, uint32_t maxDimension) noexcept {
+std::optional<OpenedDDS> open_dds(const std::filesystem::path& path) noexcept {
   constexpr size_t MaxHeaderSize = sizeof(uint32_t) + sizeof(DDSHeader) + sizeof(DDSHeaderDX10);
   auto file = io::open_file(path, "rb");
   if (!file) {
@@ -378,24 +412,49 @@ std::optional<MipTail> load_dds_mip_tail(const std::filesystem::path& path, uint
   if (end <= 0 || static_cast<uint64_t>(end) > SIZE_MAX) {
     return std::nullopt;
   }
-  const size_t fileSize = static_cast<size_t>(end);
   std::array<uint8_t, MaxHeaderSize> headerBytes{};
-  const size_t headerSize = std::min(fileSize, headerBytes.size());
+  const size_t headerSize = std::min(static_cast<size_t>(end), headerBytes.size());
   if (!io::read_at(file.get(), 0, headerBytes.data(), headerSize)) {
     return std::nullopt;
   }
-
   const auto dds = parse_dds_header({headerBytes.data(), headerSize});
   if (!dds.has_value()) {
     return std::nullopt;
   }
+  return OpenedDDS{.file = std::move(file), .size = static_cast<uint64_t>(end), .dds = *dds};
+}
+
+// Straight from the file into the texture: it was read whole first and then copied, twice its size at once.
+std::optional<ConvertedTexture> load_dds_file(const std::filesystem::path& path, uint64_t maxBytes,
+                                              LoadReport* report) noexcept {
+  const auto opened = open_dds(path);
+  if (!opened.has_value()) {
+    return std::nullopt;
+  }
+  return read_levels(opened->dds, opened->size, maxBytes, report, [&](uint64_t offset, void* dst, size_t size) {
+    return io::read_at(opened->file.get(), offset, dst, size);
+  });
+}
+
+std::optional<MipTail> parse_dds_mip_tail(ArrayRef<uint8_t> bytes, uint32_t maxDimension) noexcept {
+  const auto dds = parse_dds_header(bytes);
+  return dds.has_value() ? slice_mip_tail(bytes, *dds, maxDimension) : std::nullopt;
+}
+
+std::optional<MipTail> load_dds_mip_tail(const std::filesystem::path& path, uint32_t maxDimension) noexcept {
+  const auto opened = open_dds(path);
+  if (!opened.has_value()) {
+    return std::nullopt;
+  }
+  const ParsedDDS* dds = &opened->dds;
+  const uint64_t fileSize = opened->size;
   const auto layout = mip_tail_layout(*dds, maxDimension);
   if (!layout.has_value() || layout->dataOffset > fileSize || layout->dataSize > fileSize - layout->dataOffset) {
     return std::nullopt;
   }
 
   ByteBuffer data{layout->dataSize};
-  if (!io::read_at(file.get(), layout->dataOffset, data.data(), data.size())) {
+  if (data.data() == nullptr || !io::read_at(opened->file.get(), layout->dataOffset, data.data(), data.size())) {
     return std::nullopt;
   }
   return MipTail{
