@@ -319,6 +319,9 @@ public:
     }
   }
   void reserve_extra(size_t size) { resize(m_length + size, true); }
+  // aleks2 (1.2.2): the size it may grow to without moving, and a write past what was appended (lib/gfx/ordered.hpp).
+  [[nodiscard]] size_t capacity() const noexcept { return m_capacity; }
+  void write_at(size_t offset, const void* data, size_t size) noexcept { memcpy(m_data + offset, data, size); }
 
   ByteBuffer clone() const {
     ByteBuffer clone{m_length};

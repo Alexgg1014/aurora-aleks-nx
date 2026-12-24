@@ -141,6 +141,21 @@ Range push_indices(const uint8_t* data, size_t length, size_t alignment);
 Range push_uniform(const uint8_t* data, size_t length);
 Range push_storage(const uint8_t* data, size_t length);
 
+/// aleks2 (1.2.2): the calls above in stream order, without draining the FIFO (lib/gfx/ordered.hpp). Each returns
+/// false, having done nothing, when it cannot (off, not deko3d, outside a frame, inside a display list, too much
+/// data): the caller then drains and uses the plain call. Game thread only.
+bool ordered_available() noexcept;
+bool push_verts_ordered(const uint8_t* data, size_t length, size_t alignment, Range& out);
+bool push_indices_ordered(const uint8_t* data, size_t length, size_t alignment, Range& out);
+bool push_uniform_ordered(const uint8_t* data, size_t length, Range& out);
+bool push_storage_ordered(const uint8_t* data, size_t length, Range& out);
+bool push_custom_draw_ordered(DrawTypeId type, const void* payload, size_t payloadSize);
+bool push_encoder_task_ordered(EncoderTaskId type, const void* payload, size_t payloadSize);
+/// is_offscreen(), but at the point of the stream the game thread has written to, with no need to drain.
+bool offscreen_at_write_point() noexcept;
+/// scene_render_target_layout() may be read without draining: no normal buffer waits to be added.
+bool scene_layout_settled() noexcept;
+
 struct ResolveDesc {
   bool color = true;
   bool depth = false;

@@ -13,6 +13,10 @@
 
 #include <tracy/Tracy.hpp>
 
+#if defined(AURORA_GFX_DEKO3D)
+#include "replay_probe.hpp"
+#endif
+
 namespace aurora::gx {
 namespace {
 constexpr Module Log{"aurora::gx"};
@@ -772,6 +776,57 @@ void report_mismatch(const ShaderInfo& info, const ByteBuffer& correct, const By
 }
 } // namespace
 
+#if defined(AURORA_GFX_DEKO3D)
+// aleks2 (replay P0): the probe's hook (replay_probe.hpp). Inside this block on purpose: the pipeline identity
+// (cmake/AuroraPipelineIdentity.cmake) leaves AURORA_GFX_DEKO3D blocks out, so this lab code does not make every
+// console prepare its shaders again. The Switch build always defines it; the probe runs on Dawn and deko3d alike.
+static uint64_t replay_layout_hash(const UniformLayoutKey& key) noexcept {
+  uint64_t h = 0xcbf29ce484222325ull;
+  const auto add = [&h](uint64_t v) { h = (h ^ v) * 0x100000001b3ull; };
+  add(key.uniformSize);
+  add(key.sampledTextures);
+  add(key.lineMode);
+  add(key.loadsTevReg);
+  add(key.sampledColorChannels);
+  add(key.sampledKColors);
+  add(key.flags);
+  for (const u8 c : key.channelRegs) {
+    add(c);
+  }
+  return h;
+}
+
+static void replay_probe(const ShaderInfo& info, const uint8_t* data, size_t size) noexcept {
+  const uint64_t layout = replay_layout_hash(layout_key(info));
+  const replay::SectionTable* table = replay::find_table(layout);
+  if (table == nullptr) {
+    // Once per layout: the section offsets depend on the layout only, not on the values.
+    SectionMarks marks;
+    ByteBuffer filled;
+    fill_uniform(filled, info, marks);
+    std::array<std::pair<size_t, size_t>, static_cast<size_t>(UniformSection::Count)> starts{};
+    size_t n = 0;
+    for (size_t i = 0; i < marks.start.size(); ++i) {
+      if (marks.present[i]) {
+        starts[n++] = {marks.start[i], i};
+      }
+    }
+    std::sort(starts.begin(), starts.begin() + n);
+    replay::SectionTable built{.size = static_cast<uint32_t>(filled.size())};
+    for (size_t i = 0; i < n; ++i) {
+      const size_t end = i + 1 < n ? starts[i + 1].first : filled.size();
+      if (end > starts[i].first) {
+        built.spans[built.count++] = {static_cast<uint16_t>(starts[i].first),
+                                      static_cast<uint16_t>(end - starts[i].first),
+                                      static_cast<replay::Section>(starts[i].second)};
+      }
+    }
+    table = replay::add_table(layout, built);
+  }
+  replay::probe_block(layout, *table, data, size);
+}
+#endif
+
 void forget_last_uniform() noexcept {
   g_uniformRepeat.forget();
   g_inPlaceLast.valid = false;
@@ -816,6 +871,16 @@ static gfx::Range build_uniform_in_place(const ShaderInfo& info) noexcept {
 
 gfx::Range build_uniform(const ShaderInfo& info) noexcept {
   ZoneScoped;
+#if defined(AURORA_GFX_DEKO3D)
+  if (replay::probe_enabled()) {
+    // The scratch path even under UNIFORM_IN_PLACE: the probe reads the block from ordinary memory, never staging.
+    auto& probeBuf = scratch_block();
+    probeBuf.clear();
+    fill_uniform(probeBuf, info, NoSectionMarks{});
+    replay_probe(info, probeBuf.data(), probeBuf.size());
+    return push_full(probeBuf);
+  }
+#endif
   if ((g_fifoFast.load(std::memory_order_relaxed) & AURORA_FIFO_FAST_UNIFORM_IN_PLACE) != 0) {
     return build_uniform_in_place(info);
   }
@@ -847,6 +912,11 @@ gfx::Range rebuild_uniform(const ShaderInfo& info, bool pipelineOnly, gfx::Range
     bump(g_reuseStats.candidates);
     if (mode == AURORA_UNIFORM_REUSE_ON) {
       bump(g_reuseStats.reuses);
+#if defined(AURORA_GFX_DEKO3D)
+      if (replay::probe_enabled()) {
+        replay::probe_reused_block();
+      }
+#endif
       return current;
     }
   }
@@ -861,6 +931,11 @@ gfx::Range rebuild_uniform(const ShaderInfo& info, bool pipelineOnly, gfx::Range
     }
   }
   // Whatever the comparison said, the block drawn is the one just filled.
+#if defined(AURORA_GFX_DEKO3D)
+  if (replay::probe_enabled()) {
+    replay_probe(info, buf.data(), buf.size());
+  }
+#endif
   const gfx::Range range = push_full(buf);
 
   g_tracker.valid = true;

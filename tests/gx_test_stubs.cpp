@@ -47,6 +47,9 @@ Resources& resources() noexcept {
 }
 
 void increment_merged_draw_count() noexcept {}
+void place_stream_data(uint8_t, uint32_t, const uint8_t*, uint32_t) {}
+void record_custom_draw_in_order(uint64_t, const void*, uint32_t) {}
+void record_encoder_task_in_order(uint64_t, const void*, uint32_t) {}
 void count_draw_event(DrawEvent) noexcept {}
 } // namespace aurora::gfx::detail
 

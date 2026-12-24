@@ -13,6 +13,7 @@
 #endif
 #include "gfx/resources.hpp"
 #include "gfx/frame.hpp"
+#include "gfx/ordered.hpp"
 #include "gfx/recording.hpp"
 #include "gfx/render_worker.hpp"
 #include "gx/command_processor.hpp"
@@ -322,6 +323,7 @@ bool begin_frame() noexcept {
       const bool begun = gfx::begin_frame(true);
       AURORA_ASSERT(begun, "aurora: the deko3d frame could not begin on the FIFO worker");
     });
+    gfx::ordered::begin_frame();  // aleks2 (1.2.2)
     gx::fifo::begin_frame();
     return true;
   }
@@ -331,6 +333,7 @@ bool begin_frame() noexcept {
   if (!gfx::begin_frame()) {
     return false;
   }
+  gfx::ordered::begin_frame();  // aleks2 (1.2.2)
   gx::fifo::begin_frame();
 #endif
   return true;

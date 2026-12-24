@@ -1,4 +1,5 @@
 #include <dolphin/mtx.h>
+#include "mtx_simd.h"
 
 #include <assert.h>
 #include <math.h>
@@ -22,6 +23,9 @@ void C_MTXIdentity(Mtx m) {
 void C_MTXCopy(const Mtx src, Mtx dst) {
   assert(src && "MTXCopy():  NULL MtxPtr 'src' ");
   assert(dst && "MTXCopy():  NULL MtxPtr 'dst' ");
+#ifdef AURORA_MTX_SIMD
+  mtx_copy(src, dst);
+#else
   if (src != dst) {
     dst[0][0] = src[0][0];
     dst[0][1] = src[0][1];
@@ -36,9 +40,16 @@ void C_MTXCopy(const Mtx src, Mtx dst) {
     dst[2][2] = src[2][2];
     dst[2][3] = src[2][3];
   }
+#endif
 }
 
 void C_MTXConcat(const Mtx a, const Mtx b, Mtx ab) {
+#ifdef AURORA_MTX_SIMD
+  assert(a && "MTXConcat():  NULL MtxPtr 'a'  ");
+  assert(b && "MTXConcat():  NULL MtxPtr 'b'  ");
+  assert(ab && "MTXConcat():  NULL MtxPtr 'ab' ");
+  mtx_concat(a, b, ab);
+#else
   Mtx mTmp;
   MtxPtr m;
 
@@ -70,6 +81,7 @@ void C_MTXConcat(const Mtx a, const Mtx b, Mtx ab) {
   if (m == mTmp) {
     C_MTXCopy(mTmp, ab);
   }
+#endif
 }
 
 void C_MTXConcatArray(const Mtx a, const Mtx* srcBase, Mtx* dstBase, u32 count) {

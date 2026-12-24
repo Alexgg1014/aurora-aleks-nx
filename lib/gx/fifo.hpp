@@ -106,6 +106,14 @@ void begin_display_list(uint8_t* buf, uint32_t size);
 uint32_t end_display_list();
 bool in_display_list();
 
+// aleks2 (1.2.2): a command written now is decoded by the worker, in this frame (lib/gfx/ordered.cpp).
+bool accepts_ordered() noexcept;
+
+// aleks2 (1.2.2, dl_ref): puts a display list in the stream by address. False: not done, the caller copies it.
+bool write_dl_ref(const void* data, uint32_t length);
+// The list the next GXCallDisplayList may pass by address (aurora_gx_mark_display_list). Game thread only.
+extern const void* sMarkedDisplayList;
+
 // Ensure all buffered commands have been processed. `site` only says which caller
 // the wait is counted under (H35 telemetry; a caller tag takes precedence).
 void drain(DrainSite site = DrainSite::Other);

@@ -1,4 +1,5 @@
 #include "command_processor.hpp"
+#include "replay_probe.hpp"
 
 #include "../gfx/depth_peek.hpp"
 #include "../gfx/recording.hpp"
@@ -1066,6 +1067,27 @@ void handle_aurora(ByteReader& reader) noexcept {
     gfx::begin_offscreen(width, height);
   } else if (subCmd == GX_AURORA_END_OFFSCREEN) {
     gfx::end_offscreen();
+  } else if (subCmd == GX_AURORA_STREAM_DATA) {
+    const u8 buffer = reader.read<u8>();
+    const u32 offset = reader.read<u32>();
+    const auto bytes = reader.take(reader.read<u32>());
+    gfx::detail::place_stream_data(buffer, offset, bytes.data(), static_cast<u32>(bytes.size()));
+  } else if (subCmd == GX_AURORA_CUSTOM_DRAW || subCmd == GX_AURORA_ENCODER_TASK) {
+    const u64 type = reader.read<u64>();
+    const auto payload = reader.take(reader.read<u32>());
+    if (subCmd == GX_AURORA_CUSTOM_DRAW) {
+      gfx::detail::record_custom_draw_in_order(type, payload.data(), static_cast<u32>(payload.size()));
+    } else {
+      gfx::detail::record_encoder_task_in_order(type, payload.data(), static_cast<u32>(payload.size()));
+    }
+  } else if (subCmd == GX_AURORA_CALL_DL_REF) {
+    // aleks2 (1.2.2, dl_ref): the list's commands, read where they are (fifo::write_dl_ref keeps the memory alive).
+    const u8* list = reinterpret_cast<const u8*>(reader.read<u64>());
+    process(list, reader.read<u32>());
+  } else if (subCmd == GX_AURORA_REPLAY_NOTE) {
+    const u8 ticks = reader.read<u8>();
+    const u8 flags = reader.read<u8>();
+    replay::probe_note_frame(ticks, flags, reader.read<f32>());
   } else if (subCmd == GX_AURORA_DESTROY_TEXOBJ) {
     evict_texture_object(reader.read<u32>());
   } else if (subCmd == GX_AURORA_DESTROY_TLUT) {

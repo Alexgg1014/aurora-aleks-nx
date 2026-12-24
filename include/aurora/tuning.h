@@ -100,6 +100,25 @@ typedef enum {
 void aurora_gx_set_uniform_reuse_mode(AuroraUniformReuseMode mode);
 AuroraUniformReuseMode aurora_gx_get_uniform_reuse_mode(void);
 
+/* aleks2 (replay): measurements for replaying the last tick's packet on interpolated frames (lib/gx/replay_probe.hpp).
+ * PROBE keeps every GX uniform block of the last two ticks in memory and logs every 30 s how many pair up, what would
+ * not be blended and the cost; nothing drawn changes. VERIFY also compares the blend with what the game draws, and
+ * needs the game to draw tick frames at step 1. OFF by default; safe to change at any time. */
+typedef enum {
+  AURORA_REPLAY_OFF = 0,
+  AURORA_REPLAY_PROBE = 1,
+  AURORA_REPLAY_VERIFY = 2,
+} AuroraReplayMode;
+void aurora_gx_set_replay_mode(AuroraReplayMode mode);
+AuroraReplayMode aurora_gx_get_replay_mode(void);
+enum {
+  AURORA_REPLAY_NOTE_CUT = 1u << 0,  /* the two ticks are not to be blended (new presentation epoch) */
+  AURORA_REPLAY_NOTE_HELD = 1u << 1, /* the game holds this presentation at the newest tick */
+};
+/* Game thread, once per interpolated-presentation frame, right before the game's Draw: the simulation ticks it ran and
+ * the step it draws at. Does nothing while the mode is OFF. */
+void aurora_gx_replay_note_frame(int ticks, unsigned flags, float step);
+
 /* Cumulative since launch (subtract two readings). */
 typedef struct {
   uint64_t full_builds;      /* blocks filled in full */
@@ -250,6 +269,23 @@ void aurora_gx_set_fifo_fast(uint32_t mask);
 /* aleks2 (v1.1-perf-lab-3): fifo_quiet -- the FIFO worker and a draining game thread are woken only when they sleep
  * (libstdc++'s atomic notify is a mutex and a kernel broadcast on newlib, waiter or not). Can change at any time. */
 void aurora_gx_set_fifo_quiet(bool on);
+/* aleks2 (1.2.2): dl_ref -- the next GXCallDisplayList of a marked list puts its address in the command stream instead of
+ * its bytes, and the FIFO worker reads it in place. Only for lists that are not written again and whose memory is
+ * given back through a heap that calls aurora_gx_release_memory first: that waits until the worker is past the lists
+ * in the range (any thread; returns at once when there are none). Off = every list copied, as before; any time. */
+void aurora_gx_set_dl_ref(bool on);
+void aurora_gx_mark_display_list(const void* list);
+void aurora_gx_release_memory(const void* data, size_t size);
+typedef struct {
+  uint64_t calls;       /* lists put in the stream by address */
+  uint64_t bytes;       /* bytes not copied */
+  uint64_t waits;       /* aurora_gx_release_memory calls that had to wait */
+  uint64_t wait_ns;
+} AuroraDlRefStats;
+void aurora_gx_dl_ref_stats(AuroraDlRefStats* out);
+/* aleks2 (1.2.2): mod graphics in stream order (lib/gfx/ordered.hpp): off = the ordered calls of aurora/gfx.hpp do
+ * nothing and return false, so their callers drain the FIFO as before. Game thread; can change at any time. */
+void aurora_gfx_set_ordered(bool on);
 /* aleks2 (720p60 steps 1-2): how aurora_end_frame hands the frame's command stream to the FIFO worker
  * (docs/investigaciones/720p60-async-end-frame.md).
  * 0 = sync: one stream buffer, waited for and reset at the end of the frame.

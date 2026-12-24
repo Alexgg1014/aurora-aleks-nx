@@ -1186,6 +1186,16 @@ StagingMemory staging_create(size_t slot, uint64_t size) {
     return {g_staging[slot].block.cpu, g_staging[slot].block.gpu};
 }
 
+// aleks2 (1.2.2, lib/gfx/ordered.hpp): writes back what the FIFO worker put past a region's high-water mark.
+void clean_staging_range(size_t slot, const uint8_t* data, uint32_t size) {
+    if (!cached_upload() || size == 0) return;
+    const auto& block = g_staging[slot].block;
+    const uint64_t at = uint64_t(data - static_cast<const uint8_t*>(block.cpu));
+    const uint64_t from = at & ~uint64_t(63);
+    const uint64_t to = (at + size + 63) & ~uint64_t(63);
+    dkMemBlockFlushCpuCache(block.block, uint32_t(from), uint32_t(to - from));
+}
+
 bool staging_ready(size_t slot) {
     const uint64_t frame = g_staging[slot].frame.load(std::memory_order_acquire);
     return frame == 0 || swdk::frames_completed() >= frame;

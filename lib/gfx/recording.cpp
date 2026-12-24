@@ -2,6 +2,7 @@
 
 #include "encoding.hpp"
 #include "frame.hpp"
+#include "ordered.hpp"
 #include "resource_cache.hpp"
 
 #include "clear.hpp"
@@ -11,6 +12,7 @@
 #include "tex_palette_conv.hpp"
 #include "texture.hpp"
 #include "../gx/fifo.hpp"
+#include "../gx/replay_probe.hpp"
 #include "../gx/gx.hpp"
 #include "../gx/pipeline.hpp"
 #include "../gx/shader_info.hpp"
@@ -573,6 +575,7 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   CHECK(!g_recorder.active(), "A recording session is already active");
   if (g_recorder.normalRequested && webgpu::enable_normal_buffer()) {
     g_recorder.normalRequested = false;
+    ordered::g_normalBufferPending.store(false, std::memory_order_release);  // aleks2 (1.2.2)
   }
   g_recorder.packet = &packet;
   g_recorder.frameSlot = frameSlot;
@@ -580,6 +583,7 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   g_recorder.drawCallCount = 0;
   g_recorder.mergedDrawCallCount = 0;
   gx::forget_last_uniform();
+  gx::replay::probe_frame_boundary(); // aleks2 (replay): on the thread that decodes the stream
   g_recorder.drawEvents.fill(0);
   g_recorder.suspendedEfbPass.reset();
 
@@ -649,6 +653,8 @@ void shutdown_recording() {
   g_recorder.frameSlot = 0;
   g_recorder.suppressRenderWorker = false;
   g_recorder.normalRequested = false;
+  ordered::g_normalBufferPending.store(false, std::memory_order_release);
+  ordered::g_offscreenAtWritePoint = false;
 }
 
 namespace testing {
@@ -830,6 +836,8 @@ gx::DrawData* get_last_draw_command() {
   return &inline_payload<gx::DrawData>(last.data.draw.payload.data());
 }
 
+uint32_t current_render_pass_index() noexcept { return g_recorder.currentRenderPass; }
+
 Vec2<uint32_t> get_render_target_size() noexcept {
   if (g_recorder.currentRenderPass < current_render_passes().size()) {
     const auto& size =
@@ -983,6 +991,9 @@ void clear_caches() noexcept {
   clear_bind_group_cache();
 }
 
+static bool record_custom_draw(DrawTypeId type, const void* payload, size_t payloadSize);
+static bool record_encoder_task(EncoderTaskId type, const void* payload, size_t payloadSize);
+
 bool push_custom_draw(DrawTypeId type, const void* payload, size_t payloadSize) {
   if (type == InvalidDrawType) {
     Log.warn("push_custom_draw: invalid draw type");
@@ -1002,7 +1013,12 @@ bool push_custom_draw(DrawTypeId type, const void* payload, size_t payloadSize) 
   }
 
   gx::fifo::drain(gx::fifo::DrainSite::AuxPass);
+  return record_custom_draw(type, payload, payloadSize);
+}
 
+// aleks2 (1.2.2): the recording half, for the thread that owns the recorder now.
+static bool record_custom_draw(DrawTypeId type, const void* payload, size_t payloadSize) {
+  gx::replay::probe_opaque_command();
   if (!g_recorder.active() || g_recorder.currentRenderPass == UINT32_MAX) {
     Log.warn("push_custom_draw: called outside an active render pass");
     return false;
@@ -1057,6 +1073,7 @@ bool create_pass(uint32_t width, uint32_t height) {
   }
 
   begin_offscreen(width, height);
+  ordered::g_offscreenAtWritePoint = true;  // aleks2 (1.2.2)
   return true;
 }
 
@@ -1084,6 +1101,7 @@ bool resolve_pass(const ResolveDesc& desc, ResolvedTargets& out) {
   if (desc.normal && !g_recorder.inOffscreen && !webgpu::g_graphicsConfig.normalBuffer && webgpu::g_hasCoreFeatures &&
       webgpu::g_graphicsConfig.msaaSamples == 1) {
     g_recorder.normalRequested = true;
+    ordered::g_normalBufferPending.store(true, std::memory_order_relaxed);  // aleks2 (1.2.2)
   }
   // Requesting no snapshots is a plain pass break (or offscreen close, discarding its output).
   if (desc.color || wantDepth || wantNormal) {
@@ -1111,6 +1129,7 @@ bool resolve_pass(const ResolveDesc& desc, ResolvedTargets& out) {
   if (g_recorder.inOffscreen) {
     // Seal the offscreen pass and resume the EFB.
     end_offscreen();
+    ordered::g_offscreenAtWritePoint = false;  // aleks2 (1.2.2)
     return true;
   }
 
@@ -1142,7 +1161,12 @@ bool push_encoder_task(EncoderTaskId type, const void* payload, size_t payloadSi
   }
 
   gx::fifo::drain(gx::fifo::DrainSite::AuxPass);
+  return record_encoder_task(type, payload, payloadSize);
+}
 
+// aleks2 (1.2.2): the recording half, for the thread that owns the recorder now.
+static bool record_encoder_task(EncoderTaskId type, const void* payload, size_t payloadSize) {
+  gx::replay::probe_opaque_command();
   if (!g_recorder.active() || g_recorder.currentRenderPass == UINT32_MAX) {
     Log.warn("push_encoder_task: called outside an active render pass");
     return false;
@@ -1173,6 +1197,71 @@ bool push_encoder_task(EncoderTaskId type, const void* payload, size_t payloadSi
   resume_efb_pass_loading(prevPass);
   return true;
 }
+
+namespace detail {
+namespace {
+// The first few, then at powers of two.
+bool worth_a_warning(uint32_t& count) noexcept {
+  ++count;
+  return count <= 4 || (count & (count - 1)) == 0;
+}
+uint32_t g_droppedStreamData = 0;
+} // namespace
+
+void place_stream_data(uint8_t buffer, uint32_t offset, const uint8_t* data, uint32_t size) {
+  if (!g_recorder.active()) {
+    if (worth_a_warning(g_droppedStreamData)) {
+      Log.warn("Ordered stream data outside a frame dropped ({} so far)", g_droppedStreamData);
+    }
+    return;
+  }
+  auto& frame = current_frame_packet();
+  ByteBuffer* target = nullptr;
+  switch (static_cast<ordered::Buffer>(buffer)) {
+  case ordered::Buffer::Verts:
+    target = &frame.verts;
+    break;
+  case ordered::Buffer::Indices:
+    target = &frame.indices;
+    break;
+  case ordered::Buffer::Uniform:
+    target = &frame.uniforms;
+    break;
+  case ordered::Buffer::Storage:
+    target = &frame.storage;
+    break;
+  default:
+    break;
+  }
+  if (target == nullptr || !ordered::tail_fits(target->size(), target->capacity(), offset, size)) {
+    if (worth_a_warning(g_droppedStreamData)) {
+      Log.error("Ordered stream data does not fit: buffer {}, offset {}, {} bytes, {} appended ({} so far)", buffer,
+                offset, size, target != nullptr ? target->size() : 0, g_droppedStreamData);
+    }
+    return;
+  }
+  target->write_at(offset, data, size);
+#if defined(AURORA_GFX_DEKO3D)
+  // clean_staging writes back each region only up to what was appended to it, so this range is written back here.
+  if (dk::active()) {
+    dk::clean_staging_range(frame.stagingBuffer, target->data() + offset, size);
+  }
+#endif
+}
+
+void record_custom_draw_in_order(uint64_t type, const void* payload, uint32_t payloadSize) {
+  // The type may have gone since (its mod was turned off): the encoder skips unknown types, this only saves the work.
+  if (payloadSize <= InlineDrawPayloadSize && find_runtime_draw_type(type)) {
+    record_custom_draw(type, payload, payloadSize);
+  }
+}
+
+void record_encoder_task_in_order(uint64_t type, const void* payload, uint32_t payloadSize) {
+  if (payloadSize <= InlineDrawPayloadSize && find_runtime_encoder_task_type(type)) {
+    record_encoder_task(type, payload, payloadSize);
+  }
+}
+} // namespace detail
 
 template <>
 void push_draw_command(gx::DrawData data) {

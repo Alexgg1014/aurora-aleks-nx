@@ -57,8 +57,12 @@ void GXCallDisplayList(const void* data, u32 nbytes) {
     __GXSendFlushPrim();
   }
 
-  // Write display list contents to the FIFO
-  aurora::gx::fifo::write_data(data, nbytes);
+  // Write display list contents to the FIFO, or its address when the caller said it stays (aleks2, dl_ref)
+  const bool stays = data != nullptr && data == aurora::gx::fifo::sMarkedDisplayList;
+  aurora::gx::fifo::sMarkedDisplayList = nullptr;
+  if (!stays || !aurora::gx::fifo::write_dl_ref(data, nbytes)) {
+    aurora::gx::fifo::write_data(data, nbytes);
+  }
   aurora::gx::fifo::publish();
 }
 

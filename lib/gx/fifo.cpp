@@ -2,9 +2,12 @@
 
 #include "../thread.hpp"
 #include "command_processor.hpp"
+#include "dl_refs.hpp"
 #include "fifo_stats.hpp"
 
 #include <aurora/tuning.h>
+#include <dolphin/gx/GXAurora.h>
+#include <dolphin/gx/GXCommandList.h>
 
 #include <algorithm>
 #include <array>
@@ -13,6 +16,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <thread>
 
 #include <tracy/Tracy.hpp>
 
@@ -335,8 +339,11 @@ void stop_worker() {
 
 ProcessingMode processing_mode() noexcept { return kProcessingMode; }
 
+static void reset_dl_refs();
+
 void init() {
   stop_worker();
+  reset_dl_refs();
 
   constexpr uint32_t initialCapacity = kInitialCapacity;
   free(detail::sBufferData);
@@ -443,6 +450,74 @@ void publish() noexcept {
       process_to(target, std::memory_order_relaxed);
     }
   }
+}
+
+bool accepts_ordered() noexcept {
+  return sFrameActive && kProcessingMode == ProcessingMode::Thread && !detail::sInDisplayList;
+}
+
+const void* sMarkedDisplayList = nullptr;
+
+namespace {
+std::atomic<bool> sDlRefOn{true};
+std::mutex sDlRefMutex;
+DlRefs sDlRefs;                          // under sDlRefMutex
+std::atomic<uint32_t> sDlRefPending{0};  // sDlRefs.pending(), read without the lock
+std::atomic<uint64_t> sDlRefCalls{0}, sDlRefBytes{0}, sDlRefWaits{0}, sDlRefWaitNs{0};
+constexpr uint32_t kDlRefMinBytes = 96;  // below this the copy is as cheap as the command
+} // namespace
+
+static void reset_dl_refs() {
+  std::lock_guard lock{sDlRefMutex};
+  sDlRefs = DlRefs{};  // the stream positions start again
+  sDlRefPending.store(0, std::memory_order_release);
+}
+
+bool write_dl_ref(const void* data, uint32_t length) {
+  if (length < kDlRefMinBytes || !sDlRefOn.load(std::memory_order_relaxed) || !accepts_ordered()) {
+    return false;
+  }
+  std::lock_guard lock{sDlRefMutex};
+  if (!sDlRefs.make_room(sProcessed.load(std::memory_order_acquire))) {
+    return false;
+  }
+  write_u8(GX_AURORA);
+  write_u16(GX_AURORA_CALL_DL_REF);
+  write_u64(reinterpret_cast<uintptr_t>(data));
+  write_u32(length);
+  // Known before it is published, so whoever frees the memory from now on sees it.
+  sDlRefs.add(reinterpret_cast<uintptr_t>(data), length, sStreamBase + detail::sBufferSize);
+  sDlRefPending.store(sDlRefs.pending(), std::memory_order_release);
+  sDlRefCalls.fetch_add(1, std::memory_order_relaxed);
+  sDlRefBytes.fetch_add(length, std::memory_order_relaxed);
+  return true;
+}
+
+// Every reference is published by the GXCallDisplayList that wrote it, in an active frame, so the worker gets to it
+// without the game thread: waiting here cannot deadlock whichever thread frees.
+static void release_memory(const void* data, size_t size) {
+  if (sDlRefPending.load(std::memory_order_acquire) == 0) {
+    return;
+  }
+  uint64_t target;
+  {
+    std::lock_guard lock{sDlRefMutex};
+    target = sDlRefs.overlap(reinterpret_cast<uintptr_t>(data), size, sProcessed.load(std::memory_order_acquire));
+  }
+  if (target == 0 || std::this_thread::get_id() == sWorkerThread.get_id()) {
+    return;  // the worker itself (a mod's callback) cannot wait for the worker
+  }
+  const uint64_t start = now_ns();
+  while (sProcessed.load(std::memory_order_acquire) < target) {
+    if (now_ns() - start > 2'000'000'000ull) {
+      Log.error("dl_ref: the FIFO worker did not reach {} in 2 s (at {})", target,
+                sProcessed.load(std::memory_order_relaxed));
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds{50});
+  }
+  sDlRefWaits.fetch_add(1, std::memory_order_relaxed);
+  sDlRefWaitNs.fetch_add(now_ns() - start, std::memory_order_relaxed);
 }
 
 DrawDoneCallback set_draw_done_callback(DrawDoneCallback callback) noexcept {
@@ -695,6 +770,24 @@ void wait_for_jobs() {
 stats::Counters& counters() noexcept { return sStats; }
 
 } // namespace aurora::gx::fifo
+
+extern "C" void aurora_gx_set_dl_ref(bool on) {
+  aurora::gx::fifo::sDlRefOn.store(on, std::memory_order_relaxed);
+}
+
+extern "C" void aurora_gx_mark_display_list(const void* list) { aurora::gx::fifo::sMarkedDisplayList = list; }
+
+extern "C" void aurora_gx_release_memory(const void* data, size_t size) {
+  aurora::gx::fifo::release_memory(data, size);
+}
+
+extern "C" void aurora_gx_dl_ref_stats(AuroraDlRefStats* out) {
+  using namespace aurora::gx::fifo;
+  if (out != nullptr) {
+    *out = {sDlRefCalls.load(std::memory_order_relaxed), sDlRefBytes.load(std::memory_order_relaxed),
+            sDlRefWaits.load(std::memory_order_relaxed), sDlRefWaitNs.load(std::memory_order_relaxed)};
+  }
+}
 
 extern "C" void aurora_gx_set_fifo_quiet(bool on) {
   aurora::gx::fifo::sQuiet.store(on, std::memory_order_relaxed);

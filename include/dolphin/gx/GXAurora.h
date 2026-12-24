@@ -80,6 +80,22 @@ extern "C" {
 #define GX_AURORA_END_OFFSCREEN 0x003A
 
 /**
+ * aleks2 (1.2.2): written by the renderer's own API for mods (lib/gfx/ordered.cpp), never by a display list.
+ * STREAM_DATA: u8 buffer, u32 offset, u32 size, then the bytes. CUSTOM_DRAW, ENCODER_TASK: u64 type, u32 payload
+ * size, then the payload.
+ */
+#define GX_AURORA_STREAM_DATA 0x0050
+#define GX_AURORA_CUSTOM_DRAW 0x0051
+#define GX_AURORA_REPLAY_NOTE            0x0053 /* aleks2: what this frame shows (aurora_gx_replay_note_frame) */
+#define GX_AURORA_ENCODER_TASK 0x0052
+
+/**
+ * aleks2 (1.2.2, dl_ref): a display list read where it is instead of copied into the stream: u64 address, u32 size.
+ * Written by GXCallDisplayList for a list marked with aurora_gx_mark_display_list, never by a display list.
+ */
+#define GX_AURORA_CALL_DL_REF 0x0054
+
+/**
  * Draw primitives with the vertex count derived from a byte length, as written by
  * GXBegin(prim, fmt, GX_AUTO). Must be followed by a u8 draw opcode (vtxfmt|prim),
  * a u32 vertex data byte length, then that many bytes of vertex data. The byte length

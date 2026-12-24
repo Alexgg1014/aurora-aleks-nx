@@ -18,6 +18,11 @@ void begin_recording(FramePacket& packet, size_t frameSlot);
 RecordedFrame end_recording();
 void shutdown_recording();
 void increment_merged_draw_count() noexcept;
+// aleks2 (1.2.2, ordered.hpp): a mod's request, carried out by the FIFO worker where the stream has it. `buffer` is an
+// ordered::Buffer. What cannot be done is dropped, with a warning now and then.
+void place_stream_data(uint8_t buffer, uint32_t offset, const uint8_t* data, uint32_t size);
+void record_custom_draw_in_order(uint64_t type, const void* payload, uint32_t payloadSize);
+void record_encoder_task_in_order(uint64_t type, const void* payload, uint32_t payloadSize);
 
 // What the GX draw path had to do, or why two draws could not become one, counted per
 // frame for the profiler overlay and the benchmark report.
@@ -124,6 +129,8 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
                        GXPixelFmt sourceFormat);
 uint32_t align_uniform(uint32_t value);
 Vec2<uint32_t> get_render_target_size() noexcept;
+// aleks2 (replay): the index of the render pass draws go to now (UINT32_MAX outside one).
+uint32_t current_render_pass_index() noexcept;
 void set_viewport(const Viewport& viewport) noexcept;
 void set_scissor(const ClipRect& scissor) noexcept;
 void push_debug_group(std::string label);

@@ -57,6 +57,8 @@ struct StagingMemory {
 StagingMemory staging_create(size_t slot, uint64_t size);
 // any thread: the GPU has finished the last frame that read the slot
 bool staging_ready(size_t slot);
+// aleks2 (1.2.2, FIFO worker): size bytes at `data`, inside the slot, written past what was appended to it
+void clean_staging_range(size_t slot, const uint8_t* data, uint32_t size);
 // render worker: the frame being recorded reads the slot (begin_frame's work item)
 void frame_begin(detail::FramePacket& frame);
 // render worker: one sealed pass, copy or task with the uploads queued before it (encode_op)
